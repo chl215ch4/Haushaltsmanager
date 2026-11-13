@@ -178,6 +178,8 @@
   }
   .task-item:active{transform:scale(.98)}
   .task-item.done-today{opacity:.45;pointer-events:none}
+  .task-item.greyed-out{opacity:.42;filter:grayscale(0.65);border-style:dashed;background:var(--surf)}
+  .task-item.greyed-out:active{transform:scale(.98);opacity:.6}
   .task-item.overdue{border-color:rgba(239,68,68,.4);background:rgba(239,68,68,.04)}
   .task-em{font-size:26px;flex-shrink:0}
   .task-info{flex:1;min-width:0}
@@ -383,6 +385,9 @@
       <span class="sec-title">🏆 Punkte-Ranking (<span id="dash-rank-month"></span>)</span>
     </div>
     <div id="dash-ranking-list"></div>
+    <div style="display:flex;justify-content:center;gap:10px;margin-top:12px">
+      <button class="btn btn-sm btn-secondary" onclick="openChangePinModalM()">🔒 PIN ändern</button>
+    </div>
     <div style="height:12px"></div>
   </div>
 
@@ -491,6 +496,13 @@
       <input type="text" id="erf-barcode" placeholder="Code…" autocomplete="off"
              onkeydown="if(event.key==='Enter') processErfBarcode()" />
     </div>
+
+    <!-- Schnellerfassung Kacheln -->
+    <div id="erf-tiles-m-grp" style="margin-bottom:14px;display:none">
+      <label style="display:block;font-size:12px;font-weight:600;color:var(--tx2);margin-bottom:6px;text-transform:uppercase;letter-spacing:.4px">⚡ Schnellerfassung</label>
+      <div class="kacheln-wrap" id="erf-kacheln-m" style="margin-bottom:0"></div>
+    </div>
+
     <div class="modal-acts">
       <button class="btn btn-primary btn-lg" onclick="processErfBarcode()">Weiter →</button>
       <button class="btn btn-ghost btn-lg" onclick="closeSheet('sh-erfassen')">Abbrechen</button>
@@ -739,7 +751,139 @@
     <div class="modal-acts">
       <button class="btn btn-primary btn-lg" onclick="saveSyncUrl()">💾 Speichern & Laden</button>
       <button class="btn btn-secondary btn-lg" onclick="doManualSync()">🔄 Jetzt aktualisieren</button>
+      <button class="btn btn-secondary btn-lg" onclick="closeSheet('sh-sync'); openChangePinModalM()">🔒 Sicherheits-PIN ändern</button>
       <button class="btn btn-ghost btn-lg" onclick="closeSheet('sh-sync')">Schließen</button>
+    </div>
+  </div>
+</div>
+
+<!-- AUFGABE BEARBEITEN / LÖSCHEN -->
+<div class="overlay" id="sh-edit-task-m">
+  <div class="sheet">
+    <div class="sheet-handle"></div>
+    <div class="sheet-title" id="et-m-title">✏️ Aufgabe bearbeiten</div>
+    <input type="hidden" id="et-m-id" />
+    <input type="hidden" id="et-m-type" />
+
+    <div class="form-grp">
+      <label>Name der Aufgabe</label>
+      <input type="text" id="et-m-name" placeholder="z.B. Staubsaugen" />
+    </div>
+
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+      <div class="form-grp">
+        <label>Emoji</label>
+        <input type="text" id="et-m-emoji" maxlength="2" placeholder="🧹" style="font-size:24px;text-align:center" />
+      </div>
+      <div class="form-grp">
+        <label>Punkte</label>
+        <input type="number" id="et-m-pts" min="1" max="100" value="5" />
+      </div>
+    </div>
+
+    <div class="form-grp" id="et-m-rhythm-grp">
+      <label>Wiederholungs-Rhythmus</label>
+      <select id="et-m-rhythm" onchange="handleRhythmChangeM()">
+        <option value="daily">Täglich</option>
+        <option value="every2d">Alle 2 Tage</option>
+        <option value="twice_weekly">2× pro Woche</option>
+        <option value="weekly">Wöchentlich</option>
+        <option value="biweekly">Alle 2 Wochen</option>
+        <option value="monthly">Monatlich</option>
+        <option value="quarterly">Vierteljährlich</option>
+        <option value="biannual">Halbjährlich</option>
+        <option value="weekday">Jeden Wochentag (z.B. Mittwoch)</option>
+        <option value="biweekly_day">Jeden zweiten Wochentag (z.B. Donnerstag)</option>
+        <option value="first_weekday_month">Jeden 1. Wochentag im Monat (z.B. Montag)</option>
+        <option value="last_weekday_month">Jeden letzten Wochentag im Monat (z.B. Freitag)</option>
+      </select>
+    </div>
+
+    <div class="form-grp" id="et-m-weekday-grp" style="display:none">
+      <label>Wochentag auswählen</label>
+      <select id="et-m-weekday" onchange="handleWeekdaySelectChangeM()">
+        <option value="1">Montag</option>
+        <option value="2">Dienstag</option>
+        <option value="3">Mittwoch</option>
+        <option value="4">Donnerstag</option>
+        <option value="5">Freitag</option>
+        <option value="6">Samstag</option>
+        <option value="0">Sonntag</option>
+      </select>
+    </div>
+
+    <div class="form-grp">
+      <label id="et-m-date-lbl">Nächstes Fälligkeitsdatum</label>
+      <input type="date" id="et-m-date" />
+    </div>
+
+    <div class="modal-acts">
+      <button class="btn btn-primary btn-lg" onclick="saveEditTaskM()">💾 Speichern</button>
+      <button class="btn btn-danger btn-lg" id="et-m-del-btn" onclick="deleteTaskM()">🗑️ Aufgabe löschen</button>
+      <button class="btn btn-ghost btn-lg" onclick="closeSheet('sh-edit-task-m')">Abbrechen</button>
+    </div>
+  </div>
+</div>
+
+<!-- PIN DIALOG -->
+<div class="overlay" id="sh-pin-dialog-m">
+  <div class="sheet">
+    <div class="sheet-handle"></div>
+    <div class="sheet-title" id="pin-m-title">🔒 PIN erforderlich</div>
+    <p id="pin-m-sub" style="font-size:13px;color:var(--tx2);text-align:center;margin-bottom:16px;line-height:1.5">
+      Bitte 4-stelligen Sicherheits-PIN eingeben:
+    </p>
+    <div class="form-grp">
+      <input type="password" id="pin-m-input" inputmode="numeric" maxlength="8" placeholder="••••" style="font-size:26px;letter-spacing:10px;text-align:center" onkeydown="if(event.key==='Enter') submitPinM()" />
+    </div>
+    <div class="modal-acts">
+      <button class="btn btn-primary btn-lg" onclick="submitPinM()">Bestätigen</button>
+      <button class="btn btn-ghost btn-lg" onclick="closeSheet('sh-pin-dialog-m')">Abbrechen</button>
+    </div>
+  </div>
+</div>
+
+<!-- CHANGE PIN DIALOG -->
+<div class="overlay" id="sh-change-pin-m">
+  <div class="sheet">
+    <div class="sheet-handle"></div>
+    <div class="sheet-title">🔑 Sicherheits-PIN ändern</div>
+    <div class="form-grp">
+      <label>Aktueller PIN (Standard: 0000)</label>
+      <input type="password" id="cp-m-curr" inputmode="numeric" maxlength="8" placeholder="Aktueller PIN" />
+    </div>
+    <div class="form-grp">
+      <label>Neuer 4-stelliger PIN</label>
+      <input type="password" id="cp-m-new" inputmode="numeric" maxlength="8" placeholder="Neuer PIN" />
+    </div>
+    <div class="form-grp">
+      <label>Neuen PIN bestätigen</label>
+      <input type="password" id="cp-m-confirm" inputmode="numeric" maxlength="8" placeholder="PIN wiederholen" />
+    </div>
+    <div class="modal-acts">
+      <button class="btn btn-primary btn-lg" onclick="saveChangePinM()">💾 Neuen PIN speichern</button>
+      <button class="btn btn-ghost btn-lg" onclick="closeSheet('sh-change-pin-m')">Abbrechen</button>
+    </div>
+  </div>
+</div>
+
+<!-- PUNKTE ANPASSEN DIALOG -->
+<div class="overlay" id="sh-adjust-pts-m">
+  <div class="sheet">
+    <div class="sheet-handle"></div>
+    <div class="sheet-title" id="ap-m-title">Punkte anpassen</div>
+    <input type="hidden" id="ap-m-person-id" />
+    <div class="form-grp">
+      <label>Punkte-Änderung (+ oder −)</label>
+      <input type="number" id="ap-m-delta" placeholder="z.B. 10 oder -5" />
+    </div>
+    <div class="form-grp">
+      <label>Grund (optional)</label>
+      <input type="text" id="ap-m-reason" placeholder="z.B. Bonus für Zimmer aufräumen" />
+    </div>
+    <div class="modal-acts">
+      <button class="btn btn-primary btn-lg" onclick="saveAdjustPtsM()">💾 Punkte anpassen</button>
+      <button class="btn btn-ghost btn-lg" onclick="closeSheet('sh-adjust-pts-m')">Abbrechen</button>
     </div>
   </div>
 </div>
@@ -831,6 +975,8 @@ let erfassenTiles   = ld('erfassenTiles', []);
 let deletedIds      = ld('deletedIds',    {}); // { [id]: timestamp } – tombstones to prevent resurrecting deleted items
 let points          = ld('points',        { monat:mk(), chris:0, tiffy:0, emma:0 });
 let monthHistory    = ld('monthHistory',  []);
+let productGroups   = ld('productGroups', []);
+let adminPin        = ld('adminPin',      '0000');
 let calEmbedUrl     = ld('calEmbedUrl',   '');
 let cloudSyncUrl    = ld('cloudSyncUrl',  '');
 
@@ -859,6 +1005,8 @@ function persist(skipSync=false){
   sv('deletedIds',       deletedIds);
   sv('points',           points);
   sv('monthHistory',     monthHistory);
+  sv('productGroups',    productGroups);
+  sv('adminPin',         adminPin);
   sv('calEmbedUrl',      calEmbedUrl);
   sv('cloudSyncUrl',     cloudSyncUrl);
 
@@ -873,7 +1021,9 @@ function getAllDbObj(){
     exportedAt: new Date().toISOString(),
     persons, productMap, inventory, shopping,
     recurringTasks, onceTasks, completionLog, pointAdjustments,
-    quickTiles, erfassenTiles, deletedIds, points, monthHistory, calEmbedUrl, cloudSyncUrl
+    quickTiles, erfassenTiles, deletedIds, points, monthHistory,
+    productGroups, adminPin,
+    calEmbedUrl, cloudSyncUrl
   };
 }
 
@@ -1061,6 +1211,30 @@ function mergeDbObj(data){
   if(Array.isArray(data.monthHistory)){
     const seenMon = new Set(monthHistory.map(m => m.monat));
     data.monthHistory.forEach(m => { if(!seenMon.has(m.monat)) monthHistory.push(m); });
+  }
+
+  // 9. Product Groups: union by id and merge barcodes
+  if(Array.isArray(data.productGroups)){
+    const localGroupMap = new Map(productGroups.map(g => [g.id, g]));
+    data.productGroups.forEach(rg => {
+      if(deletedIds['GRP_' + rg.id]) return;
+      if(!localGroupMap.has(rg.id)){
+        productGroups.push(rg);
+      } else {
+        const lg = localGroupMap.get(rg.id);
+        lg.name = rg.name || lg.name;
+        lg.emoji = rg.emoji || lg.emoji;
+        lg.barcodes = Array.from(new Set([...(lg.barcodes || []), ...(rg.barcodes || [])]));
+      }
+    });
+  }
+
+  // 10. Admin PIN: take remote if updated
+  if(data.adminPin && typeof data.adminPin === 'string'){
+    if(adminPin === '0000' && data.adminPin !== '0000'){
+      adminPin = data.adminPin;
+      sv('adminPin', adminPin);
+    }
   }
 
   // Update timestamps
@@ -1344,6 +1518,41 @@ function renderBestand(){
   });
 }
 
+/* ══ PRODUCT GROUPS HELPER FUNCTIONS ═════════════════════════════ */
+function getProductGroup(barcodeOrName) {
+  if (!barcodeOrName) return null;
+  const str = String(barcodeOrName).trim().toLowerCase();
+  return productGroups.find(g => {
+    if (g.id === barcodeOrName) return true;
+    if (g.barcodes && g.barcodes.some(b => String(b).trim().toLowerCase() === str)) return true;
+    if (g.name && g.name.toLowerCase() === str) return true;
+    if (productMap[barcodeOrName]?.groupId === g.id) return true;
+    return false;
+  }) || null;
+}
+
+function removeMatchingShoppingItemsM(barcode, name) {
+  const grp = getProductGroup(barcode || name);
+  const removedNames = [];
+  shopping = shopping.filter(s => {
+    let match = false;
+    if (grp) {
+      if (s.groupId && s.groupId === grp.id) match = true;
+      if (s.name && s.name.toLowerCase() === grp.name.toLowerCase()) match = true;
+    }
+    if (barcode && s.barcode && String(s.barcode).trim() === String(barcode).trim()) match = true;
+    if (name && s.name && s.name.toLowerCase() === name.toLowerCase()) match = true;
+
+    if (match) {
+      deletedIds[s.id] = Date.now();
+      removedNames.push(s.name);
+      return false; // remove from shopping
+    }
+    return true; // keep
+  });
+  return removedNames;
+}
+
 function entnehmenM(batchId, e){
   if(e) e.stopPropagation();
   const batch = inventory.find(i=>i.id===batchId);
@@ -1354,16 +1563,41 @@ function entnehmenM(batchId, e){
     deletedIds[batchId] = Date.now();
     inventory = inventory.filter(i=>i.id!==batchId);
   }
-  // Update/add shopping
-  const ex = shopping.find(s=>(batch.barcode&&s.barcode===batch.barcode)||s.name.toLowerCase()===batch.name.toLowerCase());
+
+  // Update/add shopping (respect product groups!)
+  const grp = getProductGroup(batch.barcode || batch.name);
+  const shopName = grp ? grp.name : batch.name;
+  const shopEmoji = grp ? (grp.emoji || batch.emoji) : batch.emoji;
+  const shopBarcode = grp ? null : (batch.barcode || null);
+  const shopGroupId = grp ? grp.id : null;
+
+  const ex = shopping.find(s =>
+    (grp && (s.groupId === grp.id || s.name.toLowerCase() === grp.name.toLowerCase())) ||
+    (!grp && ((batch.barcode && s.barcode === batch.barcode) || s.name.toLowerCase() === batch.name.toLowerCase()))
+  );
+
   if(ex){
-    ex.qty+=1;
+    ex.qty += 1;
     ex.updatedAt = Date.now();
+    if(grp){
+      ex.name = grp.name;
+      ex.emoji = shopEmoji;
+      ex.groupId = grp.id;
+    }
   } else {
-    shopping.push({ id:uid(), barcode:batch.barcode||null, name:batch.name, emoji:batch.emoji, qty:1, done:false, updatedAt:Date.now() });
+    shopping.push({
+      id: uid(),
+      groupId: shopGroupId,
+      barcode: shopBarcode,
+      name: shopName,
+      emoji: shopEmoji,
+      qty: 1,
+      done: false,
+      updatedAt: Date.now()
+    });
   }
   persist();
-  toast(`🛒 ${batch.emoji} ${batch.name} entnommen`);
+  toast(`🛒 ${grp ? ('Gruppe „' + grp.name + '“') : (batch.emoji + ' ' + batch.name)} auf Einkaufsliste`);
 }
 
 /* ── RENDER: EINKAUF ──────────────────────────────── */

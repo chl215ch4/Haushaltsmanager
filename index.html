@@ -150,6 +150,8 @@
     .task-card.overdue{border-color:rgba(248,113,113,.4)}
     .task-card.disabled{opacity:.4;cursor:default;pointer-events:none}
     .task-card.today-done{border-color:rgba(52,211,153,.3);opacity:.55}
+    .task-card.greyed-out{opacity:.42;filter:grayscale(.65);background:var(--surf);border-style:dashed}
+    .task-card.greyed-out:hover{opacity:.85;filter:grayscale(0);border-color:var(--yel);background:rgba(251,191,36,.06)}
     .t-emoji{font-size:20px;flex-shrink:0;line-height:1.2}
     .t-info{flex:1;min-width:0}
     .t-name{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -481,16 +483,34 @@
         <div class="sec-body" id="storage-locations-list" style="padding:0"></div>
       </div>
 
-      <!-- Right: Angelegte Produkte (Katalog) -->
+      <!-- Right: Angelegte Produkte (Katalog) & Produkt-Gruppen -->
       <div class="prod-right">
-        <div class="panel-hdr">
-          <span class="panel-title">📚 Angelegte Produkte (Katalog)</span>
-          <button class="btn btn-xs btn-primary" onclick="openCreateCatalogProductModal()">＋ Neues Produkt</button>
+        <div class="panel-hdr" style="justify-content:space-between;padding:8px 12px">
+          <div style="display:flex;gap:4px">
+            <button class="btn btn-xs btn-primary" id="btn-cat-view" onclick="switchCatalogView('catalog')">📚 Katalog (<span id="cat-count">0</span>)</button>
+            <button class="btn btn-xs btn-secondary" id="btn-grp-view" onclick="switchCatalogView('groups')">🏷️ Produkt-Gruppen (<span id="grp-count">0</span>)</button>
+          </div>
+          <div id="catalog-hdr-acts">
+            <button class="btn btn-xs btn-primary" id="btn-new-cat-prod" onclick="openCreateCatalogProductModal()">＋ Neues Produkt</button>
+            <button class="btn btn-xs btn-primary" id="btn-new-prod-grp" style="display:none" onclick="openProductGroupModal()">＋ Neue Gruppe</button>
+          </div>
         </div>
-        <div style="padding:8px 12px;background:var(--surf);border-bottom:1px solid var(--brd)">
-          <input type="text" id="catalog-search" placeholder="🔍 Im Produkt-Katalog suchen…" oninput="renderCatalogList()" />
+
+        <!-- View 1: Catalog List -->
+        <div id="catalog-view-panel" style="display:flex;flex-direction:column;flex:1;overflow:hidden">
+          <div style="padding:8px 12px;background:var(--surf);border-bottom:1px solid var(--brd)">
+            <input type="text" id="catalog-search" placeholder="🔍 Im Produkt-Katalog suchen…" oninput="renderCatalogList()" />
+          </div>
+          <div class="sec-body" id="catalog-list"></div>
         </div>
-        <div class="sec-body" id="catalog-list"></div>
+
+        <!-- View 2: Product Groups List -->
+        <div id="groups-view-panel" style="display:none;flex-direction:column;flex:1;overflow:hidden">
+          <div style="padding:8px 12px;background:var(--surf);border-bottom:1px solid var(--brd);font-size:11px;color:var(--tx2)">
+            Gleiche Produkte bündeln (z.B. Vollkorn Toast Aldi & Edeka). Auf der Einkaufsliste erscheint dann nur der Gruppenname!
+          </div>
+          <div class="sec-body" id="groups-list"></div>
+        </div>
       </div>
     </div>
   </div>
@@ -528,6 +548,18 @@
         <button class="btn btn-sm btn-primary" onclick="openNewPersonModal()">＋ Person hinzufügen</button>
       </div>
       <div class="person-cards-grid" id="person-cards-grid"></div>
+
+      <!-- Sicherheits-PIN Settings -->
+      <div style="margin-top:20px;padding:16px;background:var(--surf);border:1px solid var(--brd);border-radius:var(--r);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px">
+        <div style="display:flex;align-items:center;gap:14px">
+          <span style="font-size:28px">🔒</span>
+          <div>
+            <div style="font-size:14px;font-weight:700">Sicherheits-PIN</div>
+            <div style="font-size:12px;color:var(--tx2)">Schützt das Bearbeiten ausgegrauter Aufgaben und manuelle Punkteanpassungen. (Standard: 0000)</div>
+          </div>
+        </div>
+        <button class="btn btn-secondary" onclick="openChangePinModal()">🔑 PIN ändern</button>
+      </div>
     </div>
   </div>
 
@@ -848,9 +880,39 @@
         <option value="21">21 Tage (3 Wochen)</option><option value="30">30 Tage (1 Monat)</option><option value="60">60 Tage (2 Monate)</option>
         <option value="90">90 Tage (3 Monate)</option><option value="180">180 Tage (6 Monate)</option><option value="365">365 Tage (1 Jahr)</option>
       </select></div>
+    <div class="form-grp"><label>Produkt-Gruppe (optional)</label>
+      <select id="ce-group">
+        <option value="">Keine Gruppe (Einzelprodukt)</option>
+      </select>
+    </div>
     <div class="modal-acts">
       <button class="btn btn-secondary" onclick="closeM('m-catalog-edit')">Abbrechen</button>
       <button class="btn btn-primary"   onclick="saveCatalogProductEdit()">Speichern</button>
+    </div>
+  </div>
+</div>
+
+<!-- 11b. Product Group Modal -->
+<div class="overlay" id="m-product-group">
+  <div class="modal" style="width:480px">
+    <div class="modal-title" id="pg-title">🏷️ Produkt-Gruppe bearbeiten</div>
+    <input type="hidden" id="pg-id" />
+    <div class="form-grp"><label>Gruppen-Emoji</label><div class="epick" id="pg-epick"></div></div>
+    <div class="form-grp"><label>Gruppenname</label><input type="text" id="pg-name" placeholder="z.B. Vollkorn Toast, Milch, Butter…" /></div>
+    <div class="form-grp">
+      <label>Zugeordnete Produkte & Barcodes</label>
+      <div style="font-size:11px;color:var(--tx2);margin-bottom:6px">Wähle Produkte aus dem Katalog oder füge Barcodes hinzu:</div>
+      <div style="display:flex;gap:6px;margin-bottom:8px">
+        <input type="text" id="pg-barcode-input" placeholder="Barcode manuell eingeben (z.B. 4567)" style="flex:1" />
+        <button class="btn btn-sm btn-secondary" type="button" onclick="addBarcodeToGroupList()">＋ Code</button>
+      </div>
+      <div id="pg-assigned-chips" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px"></div>
+      <div style="max-height:160px;overflow-y:auto;border:1px solid var(--brd);border-radius:var(--rs);padding:6px;background:var(--bg)" id="pg-catalog-checklist"></div>
+    </div>
+    <div class="modal-acts">
+      <button class="btn btn-danger" id="pg-del-btn" style="display:none;margin-right:auto" onclick="deleteCurrentProductGroup()">Gruppe löschen</button>
+      <button class="btn btn-secondary" onclick="closeM('m-product-group')">Abbrechen</button>
+      <button class="btn btn-primary" onclick="saveProductGroup()">Gruppe speichern</button>
     </div>
   </div>
 </div>
@@ -930,17 +992,80 @@ function doPost(e){
     <div class="form-row">
       <div class="form-grp"><label>Punkte</label><input type="number" id="nt-pts" min="1" value="5" /></div>
       <div class="form-grp" id="nt-rhythm-grp"><label>Rhythmus</label>
-        <select id="nt-rhythm">
-          <option value="daily">Täglich</option><option value="every2d">Alle 2 Tage</option><option value="twice_weekly">2× pro Woche</option>
-          <option value="weekly" selected>Wöchentlich</option><option value="biweekly">Alle 2 Wochen</option><option value="monthly">Monatlich</option>
-          <option value="quarterly">Vierteljährlich</option><option value="biannual">Halbjährlich</option>
-        </select></div>
+        <select id="nt-rhythm" onchange="handleRhythmChange()">
+          <option value="daily">Täglich</option>
+          <option value="every2d">Alle 2 Tage</option>
+          <option value="twice_weekly">2× pro Woche</option>
+          <option value="weekly" selected>Wöchentlich</option>
+          <option value="biweekly">Alle 2 Wochen</option>
+          <option value="monthly">Monatlich</option>
+          <option value="quarterly">Vierteljährlich</option>
+          <option value="biannual">Halbjährlich</option>
+          <option value="weekday">Jeden Wochentag (z.B. Mittwoch)</option>
+          <option value="biweekly_day">Jeden 2. Wochentag (z.B. Donnerstag)</option>
+          <option value="first_weekday_month">Jeden 1. Wochentag im Monat (z.B. Montag)</option>
+          <option value="last_weekday_month">Jeden letzten Wochentag im Monat (z.B. Freitag)</option>
+        </select>
+      </div>
       <div class="form-grp" id="nt-due-grp" style="display:none"><label>Fälligkeitsdatum</label><input type="date" id="nt-due" /></div>
+    </div>
+    <div class="form-grp" id="nt-weekday-grp" style="display:none">
+      <label>Wochentag auswählen</label>
+      <select id="nt-weekday" onchange="handleWeekdaySelectChange()">
+        <option value="1">Montag</option>
+        <option value="2">Dienstag</option>
+        <option value="3">Mittwoch</option>
+        <option value="4">Donnerstag</option>
+        <option value="5">Freitag</option>
+        <option value="6">Samstag</option>
+        <option value="0">Sonntag</option>
+      </select>
     </div>
     <div class="form-grp"><label id="nt-start-lbl">Startdatum / Erstes Fälligkeitsdatum</label><input type="date" id="nt-start" /></div>
     <div class="modal-acts">
+      <button class="btn btn-danger" id="nt-del-btn" style="display:none;margin-right:auto" onclick="deleteCurrentEditTask()">Aufgabe löschen</button>
       <button class="btn btn-secondary" onclick="closeM('m-new-task')">Abbrechen</button>
       <button class="btn btn-primary" id="nt-submit-btn" onclick="saveTask()">Erstellen</button>
+    </div>
+  </div>
+</div>
+
+<!-- 13b. PIN Dialog Modal -->
+<div class="overlay" id="m-pin-dialog">
+  <div class="modal" style="width:340px;text-align:center">
+    <div style="font-size:38px;margin-bottom:6px">🔒</div>
+    <div class="modal-title" id="pin-dialog-title" style="margin-bottom:6px">PIN erforderlich</div>
+    <p style="font-size:12px;color:var(--tx2);margin-bottom:16px;line-height:1.4" id="pin-dialog-subtitle">Bitte gib deinen 4-stelligen Sicherheits-PIN ein</p>
+    <div class="form-grp" style="max-width:200px;margin:0 auto 16px">
+      <input type="password" id="pin-input" maxlength="8" placeholder="••••" style="text-align:center;font-size:24px;letter-spacing:6px;padding:8px;font-family:monospace" autocomplete="off" onkeydown="if(event.key==='Enter')submitPinDialog()" />
+    </div>
+    <div class="modal-acts" style="justify-content:center">
+      <button class="btn btn-secondary" onclick="closePinDialog()">Abbrechen</button>
+      <button class="btn btn-primary" onclick="submitPinDialog()">Bestätigen</button>
+    </div>
+  </div>
+</div>
+
+<!-- 13c. Change PIN Modal -->
+<div class="overlay" id="m-change-pin">
+  <div class="modal" style="width:360px">
+    <div class="modal-title">🔑 Sicherheits-PIN ändern</div>
+    <p style="font-size:12px;color:var(--tx2);margin-bottom:14px">Standard-PIN ist <code>0000</code>. Lege hier deinen neuen PIN fest:</p>
+    <div class="form-grp">
+      <label>Aktueller PIN</label>
+      <input type="password" id="cp-current" maxlength="8" placeholder="••••" style="font-family:monospace" />
+    </div>
+    <div class="form-grp">
+      <label>Neuer PIN (4 Stellen)</label>
+      <input type="password" id="cp-new" maxlength="8" placeholder="z.B. 1234" style="font-family:monospace" />
+    </div>
+    <div class="form-grp">
+      <label>Neuen PIN wiederholen</label>
+      <input type="password" id="cp-confirm" maxlength="8" placeholder="z.B. 1234" style="font-family:monospace" />
+    </div>
+    <div class="modal-acts">
+      <button class="btn btn-secondary" onclick="closeM('m-change-pin')">Abbrechen</button>
+      <button class="btn btn-primary" onclick="saveChangePin()">PIN speichern</button>
     </div>
   </div>
 </div>
@@ -1069,6 +1194,8 @@ let erfassenTiles  = ld('erfassenTiles', []); // [ { id, emoji, label, barcode }
 let deletedIds     = ld('deletedIds',    {}); // { [id]: timestamp } – tombstones to prevent resurrecting deleted items
 let points         = ld('points',        { monat:mk(), chris:0, tiffy:0, emma:0 });
 let monthHistory   = ld('monthHistory',  []);
+let productGroups  = ld('productGroups', []); // [ { id, name, emoji, barcodes: [] } ]
+let adminPin       = ld('adminPin',       '0000');
 let calEmbedUrl    = ld('calEmbedUrl',   '');
 let cloudSyncUrl   = ld('cloudSyncUrl',  '');
 
@@ -1169,6 +1296,8 @@ function persist(skipLiveSync = false){
   sv('deletedIds',      deletedIds);
   sv('points',          points);
   sv('monthHistory',    monthHistory);
+  sv('productGroups',   productGroups);
+  sv('adminPin',        adminPin);
   sv('calEmbedUrl',     calEmbedUrl);
   sv('cloudSyncUrl',    cloudSyncUrl);
 
@@ -1179,12 +1308,13 @@ function persist(skipLiveSync = false){
 
 function getAllDatabaseObject(){
   return {
-    version: 3,
+    version: 4,
     lastModified: _localModifiedTime,
     exportedAt: new Date().toISOString(),
     persons, productMap, inventory, shopping,
     recurringTasks, onceTasks, completionLog, pointAdjustments,
-    quickTiles, erfassenTiles, deletedIds, points, monthHistory, calEmbedUrl, cloudSyncUrl
+    quickTiles, erfassenTiles, deletedIds, points, monthHistory,
+    productGroups, adminPin, calEmbedUrl, cloudSyncUrl
   };
 }
 
@@ -1372,6 +1502,30 @@ function mergeDatabaseObject(data){
   if(Array.isArray(data.monthHistory)){
     const seenMon = new Set(monthHistory.map(m => m.monat));
     data.monthHistory.forEach(m => { if(!seenMon.has(m.monat)) monthHistory.push(m); });
+  }
+
+  // 9. Product Groups: union by id and merge barcodes
+  if(Array.isArray(data.productGroups)){
+    const localGroupMap = new Map(productGroups.map(g => [g.id, g]));
+    data.productGroups.forEach(rg => {
+      if(deletedIds['GRP_' + rg.id]) return;
+      if(!localGroupMap.has(rg.id)){
+        productGroups.push(rg);
+      } else {
+        const lg = localGroupMap.get(rg.id);
+        lg.name = rg.name || lg.name;
+        lg.emoji = rg.emoji || lg.emoji;
+        lg.barcodes = Array.from(new Set([...(lg.barcodes || []), ...(rg.barcodes || [])]));
+      }
+    });
+  }
+
+  // 10. Admin PIN: take remote if updated
+  if(data.adminPin && typeof data.adminPin === 'string'){
+    if(adminPin === '0000' && data.adminPin !== '0000'){
+      adminPin = data.adminPin;
+      sv('adminPin', adminPin);
+    }
   }
 
   // Update timestamps
@@ -1736,6 +1890,41 @@ function processScan(){
   }
 }
 
+/* ══ PRODUCT GROUPS HELPER FUNCTIONS ═════════════════════════════ */
+function getProductGroup(barcodeOrName) {
+  if (!barcodeOrName) return null;
+  const str = String(barcodeOrName).trim().toLowerCase();
+  return productGroups.find(g => {
+    if (g.id === barcodeOrName) return true;
+    if (g.barcodes && g.barcodes.some(b => String(b).trim().toLowerCase() === str)) return true;
+    if (g.name && g.name.toLowerCase() === str) return true;
+    if (productMap[barcodeOrName]?.groupId === g.id) return true;
+    return false;
+  }) || null;
+}
+
+function removeMatchingShoppingItems(barcode, name) {
+  const grp = getProductGroup(barcode || name);
+  const removedNames = [];
+  shopping = shopping.filter(s => {
+    let match = false;
+    if (grp) {
+      if (s.groupId && s.groupId === grp.id) match = true;
+      if (s.name && s.name.toLowerCase() === grp.name.toLowerCase()) match = true;
+    }
+    if (barcode && s.barcode && String(s.barcode).trim() === String(barcode).trim()) match = true;
+    if (name && s.name && s.name.toLowerCase() === name.toLowerCase()) match = true;
+
+    if (match) {
+      deletedIds[s.id] = Date.now();
+      removedNames.push(s.name);
+      return false; // remove from shopping
+    }
+    return true; // keep
+  });
+  return removedNames;
+}
+
 function saveNewProduct(){
   const code     = document.getElementById('np-barcode').value.trim();
   const name     = document.getElementById('np-name').value.trim();
@@ -1748,8 +1937,14 @@ function saveNewProduct(){
   productMap[code] = { barcode:code, name, emoji:_foodEmoji, location, defaultShelfLife:shelfLife||null };
   // Push independent batch to inventory
   inventory.push({ id:uid(), barcode:code, name, emoji:_foodEmoji, location, qty, mhd, kaufdatum, shelfLife, updatedAt:Date.now() });
+
+  // Remove matching item from shopping list (including groups!)
+  const removedShop = removeMatchingShoppingItems(code, name);
+
   persist(); closeM('m-new-prod');
-  toast(`✅ ${_foodEmoji} ${name} erfasst`);
+  let msg = `✅ ${_foodEmoji} ${name} erfasst`;
+  if(removedShop.length) msg += ` & „${removedShop[0]}“ von Einkaufsliste entfernt`;
+  toast(msg);
   renderAll();
 }
 
@@ -1763,8 +1958,14 @@ function saveExistProd(){
   if(shelfLife && !p.defaultShelfLife){ p.defaultShelfLife = shelfLife; }
   // Push as separate independent batch with product name and updatedAt
   inventory.push({ id:uid(), barcode:code, name:p.name, emoji:p.emoji, location, qty, mhd, kaufdatum, shelfLife, updatedAt:Date.now() });
+
+  // Remove matching item from shopping list (including groups!)
+  const removedShop = removeMatchingShoppingItems(code, p.name);
+
   persist(); closeM('m-exist-prod');
-  toast(`✅ Charge für ${p.emoji} ${p.name} erfasst`);
+  let msg = `✅ Charge für ${p.emoji} ${p.name} erfasst`;
+  if(removedShop.length) msg += ` & „${removedShop[0]}“ von Einkaufsliste entfernt`;
+  toast(msg);
   renderAll();
 }
 
@@ -1843,18 +2044,42 @@ function entnehmenBatch(batchId){
     inventory = inventory.filter(i => i.id !== batchId);
   }
 
-  // Add to shopping list or increase quantity
-  const existingShop = shopping.find(s => (batch.barcode && s.barcode === batch.barcode) || s.name.toLowerCase() === batch.name.toLowerCase());
+  // Add to shopping list or increase quantity (handle product groups!)
+  const grp = getProductGroup(batch.barcode || batch.name);
+  const shopName = grp ? grp.name : batch.name;
+  const shopEmoji = grp ? (grp.emoji || batch.emoji) : batch.emoji;
+  const shopBarcode = grp ? null : (batch.barcode || null);
+  const shopGroupId = grp ? grp.id : null;
+
+  const existingShop = shopping.find(s =>
+    (grp && (s.groupId === grp.id || s.name.toLowerCase() === grp.name.toLowerCase())) ||
+    (!grp && ((batch.barcode && s.barcode === batch.barcode) || s.name.toLowerCase() === batch.name.toLowerCase()))
+  );
+
   if(existingShop){
     existingShop.qty += 1;
     existingShop.updatedAt = Date.now();
+    if(grp){
+      existingShop.name = grp.name;
+      existingShop.emoji = shopEmoji;
+      existingShop.groupId = grp.id;
+    }
   } else {
-    shopping.push({ id:uid(), barcode:batch.barcode||null, name:batch.name, emoji:batch.emoji, qty:1, done:false, updatedAt:Date.now() });
+    shopping.push({
+      id: uid(),
+      groupId: shopGroupId,
+      barcode: shopBarcode,
+      name: shopName,
+      emoji: shopEmoji,
+      qty: 1,
+      done: false,
+      updatedAt: Date.now()
+    });
   }
 
   persist();
   filterEnt();
-  toast(`🛒 ${batch.emoji} ${batch.name} entnommen & auf Einkaufsliste`);
+  toast(`🛒 ${grp ? ('Gruppe „' + grp.name + '“') : (batch.emoji + ' ' + batch.name)} auf Einkaufsliste`);
   renderAll();
 }
 
@@ -2051,25 +2276,144 @@ function renderShopping(){
 }
 
 /* ══ TASKS & POINT SYSTEM (MULTI-PERSON) ════════════════════════ */
-const RHYTHM_LBL = {
-  daily:'Täglich', every2d:'Alle 2 Tage', twice_weekly:'2× pro Woche',
-  weekly:'Wöchentlich', biweekly:'Alle 2 Wochen', monthly:'Monatlich',
-  quarterly:'Vierteljährlich', biannual:'Halbjährlich'
+const WEEKDAY_NAMES = {
+  1: 'Montag',
+  2: 'Dienstag',
+  3: 'Mittwoch',
+  4: 'Donnerstag',
+  5: 'Freitag',
+  6: 'Samstag',
+  0: 'Sonntag'
 };
 
-function advDate(dateStr,rhythm){
-  const d = new Date(dateStr + 'T00:00:00');
-  switch(rhythm){
-    case 'daily':       d.setDate(d.getDate()+1);  break;
-    case 'every2d':     d.setDate(d.getDate()+2);  break;
-    case 'twice_weekly':d.setDate(d.getDate()+4);  break;
-    case 'weekly':      d.setDate(d.getDate()+7);  break;
-    case 'biweekly':    d.setDate(d.getDate()+14); break;
-    case 'monthly':     d.setMonth(d.getMonth()+1);break;
-    case 'quarterly':   d.setMonth(d.getMonth()+3);break;
-    case 'biannual':    d.setMonth(d.getMonth()+6);break;
+const RHYTHM_LBL = {
+  daily: 'Täglich',
+  every2d: 'Alle 2 Tage',
+  twice_weekly: '2× pro Woche',
+  weekly: 'Wöchentlich',
+  biweekly: 'Alle 2 Wochen',
+  monthly: 'Monatlich',
+  quarterly: 'Vierteljährlich',
+  biannual: 'Halbjährlich',
+  weekday: 'Jeden Wochentag',
+  biweekly_day: 'Jeden 2. Wochentag',
+  first_weekday_month: 'Jeden 1. Wochentag im Monat',
+  last_weekday_month: 'Jeden letzten Wochentag im Monat'
+};
+
+function getRhythmLabel(rhythm, rhythmDay){
+  const dName = WEEKDAY_NAMES[rhythmDay !== undefined && rhythmDay !== null ? rhythmDay : 1] || 'Tag';
+  if(rhythm === 'weekday') return `Jeden ${dName}`;
+  if(rhythm === 'biweekly_day') return `Jeden 2. ${dName}`;
+  if(rhythm === 'first_weekday_month') return `Jeden 1. ${dName} im Monat`;
+  if(rhythm === 'last_weekday_month') return `Jeden letzten ${dName} im Monat`;
+  return RHYTHM_LBL[rhythm] || rhythm || 'Wöchentlich';
+}
+
+function getNextWeekday(fromDateStr, targetDay) {
+  const d = new Date(fromDateStr + 'T00:00:00');
+  d.setDate(d.getDate() + 1);
+  while (d.getDay() !== targetDay) {
+    d.setDate(d.getDate() + 1);
   }
   return d.toISOString().split('T')[0];
+}
+
+function getNextBiweeklyDay(fromDateStr, targetDay) {
+  const d = new Date(fromDateStr + 'T00:00:00');
+  if (d.getDay() === targetDay) {
+    d.setDate(d.getDate() + 14);
+  } else {
+    d.setDate(d.getDate() + 1);
+    while (d.getDay() !== targetDay) {
+      d.setDate(d.getDate() + 1);
+    }
+    d.setDate(d.getDate() + 7);
+  }
+  return d.toISOString().split('T')[0];
+}
+
+function getNextFirstWeekdayOfMonth(fromDateStr, targetDay) {
+  const fromD = new Date(fromDateStr + 'T00:00:00');
+  let year = fromD.getFullYear();
+  let month = fromD.getMonth();
+  let d = new Date(year, month, 1);
+  while (d.getDay() !== targetDay) {
+    d.setDate(d.getDate() + 1);
+  }
+  if (d.toISOString().split('T')[0] <= fromDateStr) {
+    month += 1;
+    d = new Date(year, month, 1);
+    while (d.getDay() !== targetDay) {
+      d.setDate(d.getDate() + 1);
+    }
+  }
+  return d.toISOString().split('T')[0];
+}
+
+function getNextLastWeekdayOfMonth(fromDateStr, targetDay) {
+  const fromD = new Date(fromDateStr + 'T00:00:00');
+  let year = fromD.getFullYear();
+  let month = fromD.getMonth();
+  let d = new Date(year, month + 1, 0);
+  while (d.getDay() !== targetDay) {
+    d.setDate(d.getDate() - 1);
+  }
+  if (d.toISOString().split('T')[0] <= fromDateStr) {
+    month += 1;
+    d = new Date(year, month + 1, 0);
+    while (d.getDay() !== targetDay) {
+      d.setDate(d.getDate() - 1);
+    }
+  }
+  return d.toISOString().split('T')[0];
+}
+
+function advDate(dateStr, rhythm, rhythmDay){
+  const targetDay = (rhythmDay !== undefined && rhythmDay !== null) ? parseInt(rhythmDay) : 1;
+  const d = new Date(dateStr + 'T00:00:00');
+  switch(rhythm){
+    case 'daily':               d.setDate(d.getDate()+1);  return d.toISOString().split('T')[0];
+    case 'every2d':             d.setDate(d.getDate()+2);  return d.toISOString().split('T')[0];
+    case 'twice_weekly':        d.setDate(d.getDate()+4);  return d.toISOString().split('T')[0];
+    case 'weekly':              d.setDate(d.getDate()+7);  return d.toISOString().split('T')[0];
+    case 'biweekly':            d.setDate(d.getDate()+14); return d.toISOString().split('T')[0];
+    case 'monthly':             d.setMonth(d.getMonth()+1);return d.toISOString().split('T')[0];
+    case 'quarterly':           d.setMonth(d.getMonth()+3);return d.toISOString().split('T')[0];
+    case 'biannual':            d.setMonth(d.getMonth()+6);return d.toISOString().split('T')[0];
+    case 'weekday':             return getNextWeekday(dateStr, targetDay);
+    case 'biweekly_day':        return getNextBiweeklyDay(dateStr, targetDay);
+    case 'first_weekday_month': return getNextFirstWeekdayOfMonth(dateStr, targetDay);
+    case 'last_weekday_month':  return getNextLastWeekdayOfMonth(dateStr, targetDay);
+    default:                    d.setDate(d.getDate()+7);  return d.toISOString().split('T')[0];
+  }
+}
+
+function handleRhythmChange(){
+  const r = document.getElementById('nt-rhythm').value;
+  const isCustomDay = ['weekday','biweekly_day','first_weekday_month','last_weekday_month'].includes(r);
+  const grp = document.getElementById('nt-weekday-grp');
+  if(grp) grp.style.display = isCustomDay ? '' : 'none';
+  if(isCustomDay){
+    const startVal = document.getElementById('nt-start').value;
+    if(startVal){
+      const currDay = new Date(startVal + 'T00:00:00').getDay();
+      document.getElementById('nt-weekday').value = currDay;
+    }
+  }
+}
+
+function handleWeekdaySelectChange(){
+  const targetDay = parseInt(document.getElementById('nt-weekday').value);
+  const startInp = document.getElementById('nt-start');
+  const curr = startInp.value || td();
+  const d = new Date(curr + 'T00:00:00');
+  if(d.getDay() !== targetDay){
+    while(d.getDay() !== targetDay){
+      d.setDate(d.getDate() + 1);
+    }
+    startInp.value = d.toISOString().split('T')[0];
+  }
 }
 
 function openNewTask(type){
@@ -2083,6 +2427,9 @@ function openNewTask(type){
   document.getElementById('nt-rhythm-grp').style.display = isRec ? '' : 'none';
   document.getElementById('nt-due-grp').style.display = isRec ? 'none' : '';
   document.getElementById('nt-due').value = '';
+  document.getElementById('nt-rhythm').value = 'weekly';
+  document.getElementById('nt-weekday-grp').style.display = 'none';
+  document.getElementById('nt-del-btn').style.display = 'none';
   document.getElementById('nt-submit-btn').textContent = 'Erstellen';
   _taskEmoji = '🧹';
   buildEPick('nt-epick', ALL_EM, _taskEmoji, em => _taskEmoji = em);
@@ -2103,15 +2450,24 @@ function openEditTask(id, type, e){
   document.getElementById('nt-pts').value = task.punkte;
   _taskEmoji = task.emoji || '🧹';
   buildEPick('nt-epick', ALL_EM, _taskEmoji, em => _taskEmoji = em);
+  document.getElementById('nt-del-btn').style.display = '';
 
   if(isRec){
     document.getElementById('nt-rhythm-grp').style.display = '';
     document.getElementById('nt-due-grp').style.display = 'none';
     document.getElementById('nt-rhythm').value = task.rhythm || 'weekly';
+    const isCustomDay = ['weekday','biweekly_day','first_weekday_month','last_weekday_month'].includes(task.rhythm);
+    document.getElementById('nt-weekday-grp').style.display = isCustomDay ? '' : 'none';
+    if(task.rhythmDay !== undefined && task.rhythmDay !== null){
+      document.getElementById('nt-weekday').value = task.rhythmDay;
+    } else if(task.naechste){
+      document.getElementById('nt-weekday').value = new Date(task.naechste + 'T00:00:00').getDay();
+    }
     document.getElementById('nt-start').value = task.naechste || td();
     document.getElementById('nt-start-lbl').textContent = 'Nächstes Fälligkeitsdatum';
   } else {
     document.getElementById('nt-rhythm-grp').style.display = 'none';
+    document.getElementById('nt-weekday-grp').style.display = 'none';
     document.getElementById('nt-due-grp').style.display = '';
     document.getElementById('nt-due').value = task.faellig || td();
     document.getElementById('nt-start').value = task.faellig || td();
@@ -2123,6 +2479,22 @@ function openEditTask(id, type, e){
   setTimeout(()=>document.getElementById('nt-name').focus(),100);
 }
 
+function deleteCurrentEditTask(){
+  const editId = document.getElementById('nt-edit-id').value;
+  const type   = document.getElementById('nt-type').value;
+  if(!editId) return;
+  const name = document.getElementById('nt-name').value;
+  if(confirm(`Möchtest du die Aufgabe „${name}" wirklich löschen?`)){
+    deletedIds[editId] = Date.now();
+    if(type === 'recurring') recurringTasks = recurringTasks.filter(t => t.id !== editId);
+    else onceTasks = onceTasks.filter(t => t.id !== editId);
+    persist();
+    closeM('m-new-task');
+    renderTasks();
+    toast('🗑️ Aufgabe gelöscht', 'warn');
+  }
+}
+
 function saveTask(){
   const editId = document.getElementById('nt-edit-id').value;
   const type   = document.getElementById('nt-type').value;
@@ -2131,12 +2503,16 @@ function saveTask(){
   const start  = document.getElementById('nt-start').value || td();
   if(!name){ toast('Bitte Namen eingeben','warn'); return; }
 
+  const rhythm = document.getElementById('nt-rhythm').value;
+  const rhythmDay = parseInt(document.getElementById('nt-weekday').value);
+
   if(editId){
     if(type === 'recurring'){
       const t = recurringTasks.find(x => x.id === editId);
       if(t){
         t.name = name; t.emoji = _taskEmoji; t.punkte = pts;
-        t.rhythm = document.getElementById('nt-rhythm').value;
+        t.rhythm = rhythm;
+        t.rhythmDay = ['weekday','biweekly_day','first_weekday_month','last_weekday_month'].includes(rhythm) ? rhythmDay : null;
         t.naechste = start;
       }
     } else {
@@ -2150,8 +2526,8 @@ function saveTask(){
     toast(`✅ Aufgabe „${name}" aktualisiert`);
   } else {
     if(type === 'recurring'){
-      const rhythm = document.getElementById('nt-rhythm').value;
-      recurringTasks.push({ id:uid(), name, emoji:_taskEmoji, rhythm, punkte:pts, naechste:start, lastCompleted:null });
+      const rDay = ['weekday','biweekly_day','first_weekday_month','last_weekday_month'].includes(rhythm) ? rhythmDay : null;
+      recurringTasks.push({ id:uid(), name, emoji:_taskEmoji, rhythm, rhythmDay: rDay, punkte:pts, naechste:start, lastCompleted:null });
     } else {
       const due = document.getElementById('nt-due').value || start;
       onceTasks.push({ id:uid(), name, emoji:_taskEmoji, faellig:due, punkte:pts, done:false, doneVon:null, doneAm:null });
@@ -2160,6 +2536,77 @@ function saveTask(){
   }
   persist(); closeM('m-new-task');
   renderTasks();
+}
+
+/* ══ PIN PROTECTION & SECURITY ═══════════════════════════════════ */
+let _pinCallback = null;
+
+function requestPin(title, subtitle, onSuccess){
+  _pinCallback = onSuccess;
+  document.getElementById('pin-dialog-title').textContent = title || '🔒 PIN erforderlich';
+  document.getElementById('pin-dialog-subtitle').textContent = subtitle || 'Bitte 4-stelligen Sicherheits-PIN eingeben:';
+  const inp = document.getElementById('pin-input');
+  inp.value = '';
+  openM('m-pin-dialog');
+  setTimeout(()=>inp.focus(),120);
+}
+
+function submitPinDialog(){
+  const entered = document.getElementById('pin-input').value.trim();
+  const currentPin = adminPin || '0000';
+  if(entered !== currentPin){
+    toast('❌ Falscher PIN! Bitte erneut versuchen.','err');
+    document.getElementById('pin-input').value = '';
+    document.getElementById('pin-input').focus();
+    return;
+  }
+  closeM('m-pin-dialog');
+  if(_pinCallback){
+    const cb = _pinCallback;
+    _pinCallback = null;
+    cb();
+  }
+}
+
+function closePinDialog(){
+  closeM('m-pin-dialog');
+  _pinCallback = null;
+}
+
+function openChangePinModal(){
+  document.getElementById('cp-current').value = '';
+  document.getElementById('cp-new').value = '';
+  document.getElementById('cp-confirm').value = '';
+  openM('m-change-pin');
+  setTimeout(()=>document.getElementById('cp-current').focus(),100);
+}
+
+function saveChangePin(){
+  const curr = document.getElementById('cp-current').value.trim();
+  const np   = document.getElementById('cp-new').value.trim();
+  const conf = document.getElementById('cp-confirm').value.trim();
+  const expected = adminPin || '0000';
+
+  if(curr !== expected){
+    toast('❌ Der aktuelle PIN ist nicht korrekt','err');
+    document.getElementById('cp-current').focus();
+    return;
+  }
+  if(!np || np.length < 4){
+    toast('⚠️ Neuer PIN muss mindestens 4 Zeichen lang sein','warn');
+    document.getElementById('cp-new').focus();
+    return;
+  }
+  if(np !== conf){
+    toast('⚠️ Die neuen PINs stimmen nicht überein','warn');
+    document.getElementById('cp-confirm').focus();
+    return;
+  }
+
+  adminPin = np;
+  persist();
+  closeM('m-change-pin');
+  toast('✅ PIN erfolgreich geändert!');
 }
 
 let _ctId=null, _ctType=null, _selectedPersons=new Set();
@@ -2211,7 +2658,7 @@ function submitCompleteTask(){
     const t = recurringTasks.find(t => t.id === id); if(!t) return;
     taskPts = t.punkte; taskName = t.name; taskEmoji = t.emoji;
     t.lastCompleted = td();
-    t.naechste = advDate(t.naechste && t.naechste >= td() ? t.naechste : td(), t.rhythm);
+    t.naechste = advDate(t.naechste && t.naechste >= td() ? t.naechste : td(), t.rhythm, t.rhythmDay);
   } else {
     const t = onceTasks.find(t => t.id === id); if(!t) return;
     taskPts = t.punkte; taskName = t.name; taskEmoji = t.emoji;
@@ -2346,26 +2793,75 @@ function renderRecurring(){
   if(!sorted.length){ c.innerHTML = '<div class="empty-st"><div class="empty-ic">🔁</div>Keine wiederkehrenden Aufgaben</div>'; return; }
   sorted.forEach(task => {
     const doneToday = task.lastCompleted === todayStr;
-    const overdue = !doneToday && task.naechste && task.naechste < todayStr;
-    const el = document.createElement('div');
-    el.className = 'task-card' + (doneToday ? ' today-done' : overdue ? ' overdue' : '');
-    if(!doneToday) el.onclick = () => openCompleteDialog(task.id,'recurring');
+    const oneDayBefore = addDays(task.naechste || todayStr, -1);
+    const isGreyedOut = !doneToday && task.naechste && todayStr < oneDayBefore;
+    const overdue = !doneToday && !isGreyedOut && task.naechste && task.naechste < todayStr;
 
+    const el = document.createElement('div');
+    el.className = 'task-card' + (doneToday ? ' today-done' : isGreyedOut ? ' greyed-out' : overdue ? ' overdue' : '');
+
+    if(doneToday){
+      // Completed today
+    } else if(isGreyedOut){
+      el.onclick = () => {
+        requestPin(
+          '🔒 Aufgabe bearbeiten',
+          `Diese Aufgabe ist erst am ${fmtD(task.naechste)} fällig. PIN eingeben zum Bearbeiten oder Löschen:`,
+          () => openEditTask(task.id, 'recurring')
+        );
+      };
+      el.title = `Gesperrt bis 1 Tag vor Fälligkeit (${fmtD(oneDayBefore)}). Klicke für PIN-Eingabe zum Bearbeiten.`;
+    } else {
+      el.onclick = () => openCompleteDialog(task.id,'recurring');
+    }
+
+    const rhythmLabel = getRhythmLabel(task.rhythm, task.rhythmDay);
     const dLabel = doneToday
       ? `✓ Heute erledigt · Wieder am ${fmtD(task.naechste)}`
-      : task.naechste ? (task.naechste === todayStr ? 'Heute fällig' : overdue ? `Überfällig seit ${fmtD(task.naechste)}` : `Fällig: ${fmtD(task.naechste)}`) : '–';
+      : isGreyedOut
+        ? `🔒 Ausgegraut · Erst am ${fmtD(task.naechste)} fällig`
+        : task.naechste ? (task.naechste === todayStr ? 'Heute fällig' : overdue ? `Überfällig seit ${fmtD(task.naechste)}` : `Fällig: ${fmtD(task.naechste)}`) : '–';
 
     el.innerHTML = `
       <span class="t-emoji">${task.emoji}</span>
-      <div class="t-info"><div class="t-name">${task.name}</div><div class="t-sub">${RHYTHM_LBL[task.rhythm]||task.rhythm} · ${dLabel}</div></div>
+      <div class="t-info">
+        <div class="t-name">${task.name} ${isGreyedOut ? '<span style="font-size:11px;opacity:0.7">🔒</span>' : ''}</div>
+        <div class="t-sub">${rhythmLabel} · ${dLabel}</div>
+      </div>
       <span class="t-pts">★${task.punkte}</span>
       <div style="display:flex;gap:4px">
-        <button class="btn btn-xs btn-secondary" onclick="openEditTask('${task.id}','recurring',event)" title="Bearbeiten">✏️</button>
-        <button class="btn btn-xs btn-danger" onclick="deleteTask('${task.id}','recurring',event)" title="Löschen">✕</button>
+        <button class="btn btn-xs btn-secondary" onclick="handleEditTaskClick('${task.id}','recurring',${isGreyedOut},event)" title="Bearbeiten">✏️</button>
+        <button class="btn btn-xs btn-danger" onclick="handleDeleteTaskClick('${task.id}','recurring',${isGreyedOut},event)" title="Löschen">✕</button>
       </div>
     `;
     c.appendChild(el);
   });
+}
+
+function handleEditTaskClick(id, type, isGreyedOut, e){
+  if(e) e.stopPropagation();
+  if(isGreyedOut){
+    requestPin(
+      '🔒 Aufgabe bearbeiten',
+      'Diese Aufgabe ist ausgegraut. PIN eingeben zum Bearbeiten:',
+      () => openEditTask(id, type)
+    );
+  } else {
+    openEditTask(id, type);
+  }
+}
+
+function handleDeleteTaskClick(id, type, isGreyedOut, e){
+  if(e) e.stopPropagation();
+  if(isGreyedOut){
+    requestPin(
+      '🔒 Aufgabe löschen',
+      'Diese Aufgabe ist ausgegraut. PIN eingeben zum Löschen:',
+      () => deleteTask(id, type)
+    );
+  } else {
+    deleteTask(id, type);
+  }
 }
 
 function renderOnce(){
@@ -2622,6 +3118,11 @@ function renderCatalogList(){
   const q = (document.getElementById('catalog-search').value||'').trim().toLowerCase();
   c.innerHTML = '';
 
+  const catCountEl = document.getElementById('cat-count');
+  const grpCountEl = document.getElementById('grp-count');
+  if(catCountEl) catCountEl.textContent = Object.keys(productMap).length;
+  if(grpCountEl) grpCountEl.textContent = productGroups.length;
+
   let list = Object.values(productMap);
   if(q){
     list = list.filter(p => p.name.toLowerCase().includes(q) || p.location.toLowerCase().includes(q) || (p.barcode && p.barcode.toLowerCase().includes(q)));
@@ -2633,12 +3134,16 @@ function renderCatalogList(){
   }
 
   list.sort((a,b) => a.name.localeCompare(b.name)).forEach(p => {
+    const grp = getProductGroup(p.barcode || p.name);
     const el = document.createElement('div');
     el.className = 'catalog-item';
     el.innerHTML = `
       <span class="cat-emoji">${p.emoji}</span>
       <div class="cat-info">
-        <div class="cat-name">${p.name}</div>
+        <div class="cat-name">
+          <span>${p.name}</span>
+          ${grp ? `<span class="badge b-pur" style="font-size:10px;margin-left:6px" title="Zugeordnet zu Gruppe ${grp.name}">🏷️ ${grp.name}</span>` : ''}
+        </div>
         <div class="cat-sub">
           <span>📍 ${p.location}</span>
           ${p.defaultShelfLife ? `<span>⏳ Haltbarkeit: ${p.defaultShelfLife} Tage</span>` : ''}
@@ -2654,6 +3159,240 @@ function renderCatalogList(){
   });
 }
 
+let _currentCatalogView = 'catalog';
+function switchCatalogView(view){
+  _currentCatalogView = view;
+  const isCat = view === 'catalog';
+
+  const btnCat = document.getElementById('btn-cat-view');
+  const btnGrp = document.getElementById('btn-grp-view');
+  const catPanel = document.getElementById('catalog-view-panel');
+  const grpPanel = document.getElementById('groups-view-panel');
+  const btnNewCat = document.getElementById('btn-new-cat-prod');
+  const btnNewGrp = document.getElementById('btn-new-prod-grp');
+
+  if(btnCat) btnCat.className = isCat ? 'btn btn-xs btn-primary' : 'btn btn-xs btn-secondary';
+  if(btnGrp) btnGrp.className = isCat ? 'btn btn-xs btn-secondary' : 'btn btn-xs btn-primary';
+  if(catPanel) catPanel.style.display = isCat ? 'flex' : 'none';
+  if(grpPanel) grpPanel.style.display = isCat ? 'none' : 'flex';
+  if(btnNewCat) btnNewCat.style.display = isCat ? '' : 'none';
+  if(btnNewGrp) btnNewGrp.style.display = isCat ? 'none' : '';
+
+  if(isCat){
+    renderCatalogList();
+  } else {
+    renderProductGroupsList();
+  }
+}
+
+function renderProductGroupsList(){
+  const c = document.getElementById('groups-list');
+  const catCountEl = document.getElementById('cat-count');
+  const grpCountEl = document.getElementById('grp-count');
+  if(catCountEl) catCountEl.textContent = Object.keys(productMap).length;
+  if(grpCountEl) grpCountEl.textContent = productGroups.length;
+
+  c.innerHTML = '';
+  if(!productGroups.length){
+    c.innerHTML = `
+      <div class="empty-st">
+        <div class="empty-ic">🏷️</div>
+        <div>Noch keine Produkt-Gruppen angelegt.</div>
+        <div style="font-size:11px;color:var(--tx2);margin-top:4px">Erstelle eine Gruppe, um z.B. Vollkorn Toast von verschiedenen Herstellern auf der Einkaufsliste zu bündeln!</div>
+        <button class="btn btn-sm btn-primary" style="margin-top:10px" onclick="openProductGroupModal()">＋ Erste Gruppe erstellen</button>
+      </div>
+    `;
+    return;
+  }
+
+  productGroups.forEach(grp => {
+    // Find linked products
+    const linkedProds = (grp.barcodes || []).map(b => productMap[b] ? `${productMap[b].emoji} ${productMap[b].name} (${b})` : `Code ${b}`);
+    const el = document.createElement('div');
+    el.className = 'catalog-item';
+    el.style.borderLeft = '3px solid var(--pur)';
+    el.innerHTML = `
+      <span class="cat-emoji">${grp.emoji || '🏷️'}</span>
+      <div class="cat-info">
+        <div class="cat-name">${grp.name} <span class="badge b-pur">${(grp.barcodes||[]).length} Produkte</span></div>
+        <div class="cat-sub" style="margin-top:3px">
+          ${linkedProds.length ? linkedProds.join(' · ') : '<em style="color:var(--tx2)">Keine Produkte zugewiesen</em>'}
+        </div>
+      </div>
+      <div style="display:flex;gap:4px">
+        <button class="btn btn-xs btn-secondary" onclick="openProductGroupModal('${grp.id}')">✎ Bearbeiten</button>
+        <button class="btn btn-xs btn-danger" onclick="deleteProductGroup('${grp.id}')">✕</button>
+      </div>
+    `;
+    c.appendChild(el);
+  });
+}
+
+let _groupEmoji = '🍞';
+let _activeGroupBarcodes = [];
+
+function openProductGroupModal(groupId){
+  const grp = groupId ? productGroups.find(g => g.id === groupId) : null;
+  document.getElementById('pg-id').value = groupId || '';
+  document.getElementById('pg-name').value = grp ? grp.name : '';
+  document.getElementById('pg-title').textContent = grp ? `🏷️ Gruppe „${grp.name}" bearbeiten` : '➕ Neue Produkt-Gruppe';
+  _groupEmoji = grp ? (grp.emoji || '🍞') : '🍞';
+  buildEPick('pg-epick', ALL_EM, _groupEmoji, em => _groupEmoji = em);
+
+  _activeGroupBarcodes = grp && Array.isArray(grp.barcodes) ? [...grp.barcodes] : [];
+  renderGroupChips();
+  renderGroupCatalogChecklist();
+
+  const delBtn = document.getElementById('pg-del-btn');
+  if(delBtn) delBtn.style.display = grp ? '' : 'none';
+
+  openM('m-product-group');
+  setTimeout(()=>document.getElementById('pg-name').focus(),100);
+}
+
+function renderGroupChips(){
+  const container = document.getElementById('pg-assigned-chips');
+  container.innerHTML = '';
+  if(!_activeGroupBarcodes.length){
+    container.innerHTML = '<span style="font-size:11px;color:var(--tx2)">Noch keine Barcodes/Produkte zugeordnet.</span>';
+    return;
+  }
+  _activeGroupBarcodes.forEach(code => {
+    const p = productMap[code];
+    const chip = document.createElement('div');
+    chip.style.cssText = 'display:inline-flex;align-items:center;gap:5px;background:var(--surf2);border:1px solid var(--brd);border-radius:14px;padding:3px 9px;font-size:11px;font-weight:600';
+    chip.innerHTML = `
+      <span>${p ? p.emoji : '🏷️'} ${p ? p.name : code}</span>
+      <span style="font-family:monospace;color:var(--acc2);font-size:10px">(${code})</span>
+      <span style="cursor:pointer;color:var(--red);margin-left:4px;font-weight:bold" onclick="removeBarcodeFromGroupList('${code}')">✕</span>
+    `;
+    container.appendChild(chip);
+  });
+}
+
+function renderGroupCatalogChecklist(){
+  const container = document.getElementById('pg-catalog-checklist');
+  container.innerHTML = '';
+  const prods = Object.values(productMap);
+  if(!prods.length){
+    container.innerHTML = '<div style="font-size:11px;color:var(--tx2)">Noch keine Produkte im Katalog angelegt. Du kannst oben Barcodes manuell eintragen.</div>';
+    return;
+  }
+  prods.sort((a,b)=>a.name.localeCompare(b.name)).forEach(p => {
+    const isChecked = _activeGroupBarcodes.includes(p.barcode);
+    const row = document.createElement('label');
+    row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:5px 8px;font-size:12px;cursor:pointer;border-radius:4px;transition:background var(--tr)';
+    row.onmouseenter = () => row.style.background = 'var(--surf2)';
+    row.onmouseleave = () => row.style.background = 'none';
+    row.innerHTML = `
+      <input type="checkbox" value="${p.barcode}" ${isChecked ? 'checked' : ''} onchange="toggleGroupProductCheck('${p.barcode}', this.checked)" />
+      <span>${p.emoji}</span>
+      <span style="flex:1;font-weight:600">${p.name}</span>
+      <span style="font-family:monospace;color:var(--tx2);font-size:10px">${p.barcode}</span>
+    `;
+    container.appendChild(row);
+  });
+}
+
+function toggleGroupProductCheck(code, isChecked){
+  if(isChecked){
+    if(!_activeGroupBarcodes.includes(code)) _activeGroupBarcodes.push(code);
+  } else {
+    _activeGroupBarcodes = _activeGroupBarcodes.filter(c => c !== code);
+  }
+  renderGroupChips();
+}
+
+function addBarcodeToGroupList(){
+  const inp = document.getElementById('pg-barcode-input');
+  const val = inp.value.trim();
+  if(!val){ toast('Bitte Barcode eingeben','warn'); return; }
+  if(!_activeGroupBarcodes.includes(val)){
+    _activeGroupBarcodes.push(val);
+    renderGroupChips();
+    renderGroupCatalogChecklist();
+    toast(`✅ Code ${val} hinzugefügt`);
+  }
+  inp.value = '';
+}
+
+function removeBarcodeFromGroupList(code){
+  _activeGroupBarcodes = _activeGroupBarcodes.filter(c => c !== code);
+  renderGroupChips();
+  renderGroupCatalogChecklist();
+}
+
+function saveProductGroup(){
+  const id   = document.getElementById('pg-id').value;
+  const name = document.getElementById('pg-name').value.trim();
+  if(!name){ toast('Bitte Gruppenname eingeben','warn'); return; }
+
+  if(id){
+    const g = productGroups.find(x => x.id === id);
+    if(g){
+      g.name = name;
+      g.emoji = _groupEmoji;
+      g.barcodes = [..._activeGroupBarcodes];
+    }
+  } else {
+    const newId = 'grp_' + uid().slice(0,6);
+    productGroups.push({
+      id: newId,
+      name,
+      emoji: _groupEmoji,
+      barcodes: [..._activeGroupBarcodes]
+    });
+  }
+
+  // Update groupId in productMap
+  const effectiveId = id || productGroups[productGroups.length - 1].id;
+  _activeGroupBarcodes.forEach(b => {
+    if(productMap[b]) productMap[b].groupId = effectiveId;
+  });
+
+  persist();
+  closeM('m-product-group');
+  toast(`✅ Produkt-Gruppe „${name}" gespeichert`);
+  renderProductGroupsList();
+  renderCatalogList();
+}
+
+function deleteCurrentProductGroup(){
+  const id = document.getElementById('pg-id').value;
+  if(id) deleteProductGroup(id);
+}
+
+function deleteProductGroup(groupId){
+  const g = productGroups.find(x => x.id === groupId);
+  if(!g) return;
+  if(confirm(`Möchtest du die Produkt-Gruppe „${g.name}" wirklich löschen? (Die verknüpften Produkte bleiben im Katalog erhalten)`)){
+    deletedIds['GRP_' + groupId] = Date.now();
+    productGroups = productGroups.filter(x => x.id !== groupId);
+    // Remove groupId from productMap
+    Object.values(productMap).forEach(p => {
+      if(p.groupId === groupId) delete p.groupId;
+    });
+    persist();
+    closeM('m-product-group');
+    toast(`🗑️ Gruppe „${g.name}" gelöscht`, 'warn');
+    renderProductGroupsList();
+    renderCatalogList();
+  }
+}
+
+function populateGroupSelect(selectedGroupId){
+  const sel = document.getElementById('ce-group');
+  if(!sel) return;
+  sel.innerHTML = '<option value="">Keine Gruppe (Einzelprodukt)</option>';
+  productGroups.forEach(g => {
+    const opt = document.createElement('option');
+    opt.value = g.id;
+    opt.textContent = `${g.emoji} ${g.name}`;
+    if(selectedGroupId === g.id) opt.selected = true;
+    sel.appendChild(opt);
+  });
+}
+
 function openCreateCatalogProductModal(){
   document.getElementById('ce-title').textContent = '➕ Neues Katalog-Produkt';
   document.getElementById('ce-original-barcode').value = '';
@@ -2661,6 +3400,7 @@ function openCreateCatalogProductModal(){
   document.getElementById('ce-name').value = '';
   document.getElementById('ce-loc').value = 'Kühlschrank';
   document.getElementById('ce-shelf').value = '7';
+  populateGroupSelect('');
   _catEmoji = '🛒';
   buildEPick('ce-epick', ALL_EM, _catEmoji, em => _catEmoji = em);
   openM('m-catalog-edit');
@@ -2676,6 +3416,8 @@ function openEditCatalogProductModal(barcode){
   document.getElementById('ce-name').value = p.name;
   document.getElementById('ce-loc').value = p.location;
   document.getElementById('ce-shelf').value = p.defaultShelfLife || '';
+  const grp = getProductGroup(barcode);
+  populateGroupSelect(p.groupId || (grp ? grp.id : ''));
   _catEmoji = p.emoji;
   buildEPick('ce-epick', ALL_EM, _catEmoji, em => _catEmoji = em);
   openM('m-catalog-edit');
@@ -2687,6 +3429,7 @@ function saveCatalogProductEdit(){
   const name        = document.getElementById('ce-name').value.trim();
   const location    = document.getElementById('ce-loc').value;
   const shelf       = parseInt(document.getElementById('ce-shelf').value) || null;
+  const groupId     = document.getElementById('ce-group').value;
 
   if(!name){ toast('Bitte Produktnamen angeben','warn'); return; }
   if(!newBarcode){ toast('Bitte Barcode/Code angeben','warn'); return; }
@@ -2696,9 +3439,32 @@ function saveCatalogProductEdit(){
     // update inventory batches barcodes
     inventory.forEach(i => { if(i.barcode === origBarcode) i.barcode = newBarcode; });
     shopping.forEach(s => { if(s.barcode === origBarcode) s.barcode = newBarcode; });
+    // update barcodes in groups
+    productGroups.forEach(g => {
+      if(g.barcodes && g.barcodes.includes(origBarcode)){
+        g.barcodes = g.barcodes.map(b => b === origBarcode ? newBarcode : b);
+      }
+    });
   }
 
-  productMap[newBarcode] = { barcode: newBarcode, name, emoji: _catEmoji, location, defaultShelfLife: shelf };
+  productMap[newBarcode] = {
+    barcode: newBarcode,
+    name,
+    emoji: _catEmoji,
+    location,
+    defaultShelfLife: shelf,
+    groupId: groupId || null
+  };
+
+  // Sync group barcodes array
+  productGroups.forEach(g => {
+    if(g.id === groupId){
+      if(!g.barcodes) g.barcodes = [];
+      if(!g.barcodes.includes(newBarcode)) g.barcodes.push(newBarcode);
+    } else {
+      if(g.barcodes) g.barcodes = g.barcodes.filter(b => b !== newBarcode);
+    }
+  });
 
   // Update existing inventory batches with new name/emoji
   inventory.forEach(i => {
@@ -2825,12 +3591,18 @@ function savePersonEdit(){
 function openAdjustPtsModal(personId){
   const p = persons.find(x => x.id === personId);
   if(!p) return;
-  document.getElementById('ap-person-id').value = p.id;
-  document.getElementById('ap-title').textContent = `⚡ Punkte für ${p.emoji} ${p.name} anpassen`;
-  document.getElementById('ap-delta').value = '';
-  document.getElementById('ap-reason').value = '';
-  openM('m-adjust-pts');
-  setTimeout(()=>document.getElementById('ap-delta').focus(),100);
+  requestPin(
+    '🔒 Punkte anpassen',
+    `Punkte für ${p.emoji} ${p.name} anpassen erfordert die PIN-Eingabe:`,
+    () => {
+      document.getElementById('ap-person-id').value = p.id;
+      document.getElementById('ap-title').textContent = `⚡ Punkte für ${p.emoji} ${p.name} anpassen`;
+      document.getElementById('ap-delta').value = '';
+      document.getElementById('ap-reason').value = '';
+      openM('m-adjust-pts');
+      setTimeout(()=>document.getElementById('ap-delta').focus(),100);
+    }
+  );
 }
 
 function savePointAdjustment(){
@@ -3092,7 +3864,7 @@ setInterval(() => {
 
 // 3. LocalStorage cross-tab sync (if multiple tabs are open on the same device)
 window.addEventListener('storage', e => {
-  if(['inventory','shopping','recurringTasks','onceTasks','points','completionLog','pointAdjustments','productMap','quickTiles','erfassenTiles','deletedIds'].includes(e.key)){
+  if(['inventory','shopping','recurringTasks','onceTasks','points','completionLog','pointAdjustments','productMap','quickTiles','erfassenTiles','deletedIds','productGroups','adminPin'].includes(e.key)){
     inventory        = ld('inventory',        []);
     shopping         = ld('shopping',         []);
     recurringTasks   = ld('recurringTasks',   []);
@@ -3104,6 +3876,8 @@ window.addEventListener('storage', e => {
     erfassenTiles    = ld('erfassenTiles',    []);
     deletedIds       = ld('deletedIds',       {});
     points           = ld('points',           {});
+    productGroups    = ld('productGroups',    []);
+    adminPin         = ld('adminPin',         '0000');
     renderAll();
   }
 });
