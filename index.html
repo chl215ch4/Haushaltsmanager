@@ -152,6 +152,17 @@
     .task-card.today-done{border-color:rgba(52,211,153,.3);opacity:.55}
     .task-card.greyed-out{opacity:.42;filter:grayscale(.65);background:var(--surf);border-style:dashed}
     .task-card.greyed-out:hover{opacity:.85;filter:grayscale(0);border-color:var(--yel);background:rgba(251,191,36,.06)}
+/* Task status colours: grau = anstehend, blau = 1 Tag vorher, gelb = heute fällig, rot = überfällig */
+.task-card.st-grey{border-left:4px solid #6b7280}
+.task-card.st-blue{border-left:4px solid #3b82f6;border-color:rgba(59,130,246,.55);background:rgba(59,130,246,.08)}
+.task-card.st-yellow{border-left:4px solid #f59e0b;border-color:rgba(245,158,11,.55);background:rgba(245,158,11,.08)}
+.task-card.st-red{border-left:4px solid #ef4444;border-color:rgba(239,68,68,.55);background:rgba(239,68,68,.08)}
+/* Shopping: drag handle + "im Wagen" (vom Handy abgehakt) */
+.drag-h{cursor:grab;touch-action:none;user-select:none;color:var(--tx2);font-size:15px;padding:0 4px;flex-shrink:0;line-height:1}
+.drag-h:active{cursor:grabbing}
+.shop-item.dragging{opacity:.85;border-color:var(--acc);box-shadow:0 6px 18px rgba(0,0,0,.45);position:relative;z-index:5}
+.shop-item.in-cart{border:2px solid var(--grn);box-shadow:0 0 0 1px rgba(52,211,153,.25) inset}
+.cart-tag{font-size:10px;font-weight:700;color:var(--grn);flex-shrink:0}
     .t-emoji{font-size:20px;flex-shrink:0;line-height:1.2}
     .t-info{flex:1;min-width:0}
     .t-name{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -1121,6 +1132,7 @@ function doPost(e){
 
 <!-- ═══ SCRIPT ════════════════════════════════════════════════ -->
 <script>
+function ymd(d){ return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0'); }
 /* ══ VIEW MODE ROUTING (Mobile <-> Tablet) ═════════════════════ */
 function switchToMobile() {
   localStorage.setItem('household_preferred_view', 'mobile');
@@ -1158,12 +1170,12 @@ function switchToTablet() {
 const ld  = (k,d)=>{ try{ return JSON.parse(localStorage.getItem(k))??d }catch{ return d } };
 const sv  = (k,v)=> localStorage.setItem(k,JSON.stringify(v));
 const uid = ()=> Date.now().toString(36)+Math.random().toString(36).slice(2);
-const td  = ()=> new Date().toISOString().split('T')[0];
+const td  = ()=> ymd(new Date());
 const mk  = ()=>{ const n=new Date(); return `${n.getFullYear()}-${String(n.getMonth()+1).padStart(2,'0')}` };
 const fmtD= s=>{ if(!s) return '–'; const [y,m,d]=s.split('-'); return `${d}.${m}.${y}` };
 const MDE = ['Januar','Februar','März','April','Mai','Juni','Juli','August','September','Oktober','November','Dezember'];
 const fmtMK= k=>{ const [y,m]=k.split('-'); return `${MDE[+m-1]} ${y}` };
-const addDays=(dateStr,n)=>{ const d=new Date(dateStr+'T00:00:00'); d.setDate(d.getDate()+n); return d.toISOString().split('T')[0] };
+const addDays=(dateStr,n)=>{ const d=new Date(dateStr+'T00:00:00'); d.setDate(d.getDate()+n); return ymd(d) };
 const daysUntil=mhd=>{ if(!mhd) return null; const t=new Date(); t.setHours(0,0,0,0); return Math.round((new Date(mhd+'T00:00:00')-t)/86400000) };
 
 /* ══ CLEAN URL HELPER ═══════════════════════════════════════════ */
@@ -1411,6 +1423,16 @@ function mergeDatabaseObject(data){
           localItem.updatedAt = rs.updatedAt;
         } else {
           localItem.qty = Math.max(localItem.qty || 1, rs.qty || 1);
+        }
+        // Manual sort order (last writer wins)
+        if((rs.orderAt || 0) > (localItem.orderAt || 0)){
+          localItem.sortOrder = rs.sortOrder;
+          localItem.orderAt = rs.orderAt;
+        }
+        // "Im Wagen" flag set from mobile (last writer wins)
+        if((rs.cartAt || 0) > (localItem.cartAt || 0)){
+          localItem.inCart = !!rs.inCart;
+          localItem.cartAt = rs.cartAt;
         }
       } else {
         shopping.push(rs);
@@ -2256,23 +2278,88 @@ function clearDoneShop(){
   toast('✅ Erledigte Einkäufe entfernt');
 }
 
+/* ── Shopping order & drag-and-drop (shared logic with mobile.html) ── */
+let _shopDragging = false;
+
+function sortedShopping(){
+  // Manual order (sortOrder); items without order keep insertion order at the end. Bought items last.
+  return shopping
+    .map((s, i) => ({ s, k: (typeof s.sortOrder === 'number') ? s.sortOrder : 1e6 + i }))
+    .sort((a, b) => (Number(!!a.s.done) - Number(!!b.s.done)) || (a.k - b.k))
+    .map(x => x.s);
+}
+
+function applyShopOrder(ids){
+  const now = Date.now();
+  ids.forEach((id, i) => {
+    const s = shopping.find(x => x.id === id);
+    if(s){ s.sortOrder = i; s.orderAt = now; }
+  });
+  persist();
+}
+
+function attachShopDrag(container, onDone, scroller){
+  container.querySelectorAll('.drag-h').forEach(h => {
+    h.addEventListener('pointerdown', ev => {
+      const row = h.closest('[data-sid]');
+      if(!row) return;
+      ev.preventDefault();
+      _shopDragging = true;
+      row.classList.add('dragging');
+      try { h.setPointerCapture(ev.pointerId); } catch(e){}
+      const move = e => {
+        const y = e.clientY;
+        if(scroller){
+          const r = scroller.getBoundingClientRect();
+          if(y < r.top + 50) scroller.scrollBy(0, -12);
+          else if(y > r.bottom - 50) scroller.scrollBy(0, 12);
+        }
+        const rows = [...container.querySelectorAll('[data-sid]')].filter(r => r !== row);
+        let before = null;
+        for(const r of rows){
+          const b = r.getBoundingClientRect();
+          if(y < b.top + b.height / 2){ before = r; break; }
+        }
+        if(before){ if(row.nextSibling !== before) container.insertBefore(row, before); }
+        else if(container.lastElementChild !== row) container.appendChild(row);
+      };
+      const up = () => {
+        h.removeEventListener('pointermove', move);
+        h.removeEventListener('pointerup', up);
+        h.removeEventListener('pointercancel', up);
+        row.classList.remove('dragging');
+        _shopDragging = false;
+        onDone([...container.querySelectorAll('[data-sid]')].map(r => r.dataset.sid));
+      };
+      h.addEventListener('pointermove', move);
+      h.addEventListener('pointerup', up);
+      h.addEventListener('pointercancel', up);
+    });
+  });
+}
+
 function renderShopping(){
+  if(_shopDragging) return; // don't rebuild the list while the user is dragging
   const c = document.getElementById('shopping-list');
   if(!shopping.length){ c.innerHTML = '<div class="empty-st"><div class="empty-ic">🛒</div>Einkaufsliste leer</div>'; return; }
-  const sorted = [...shopping].sort((a,b) => Number(a.done) - Number(b.done));
+  const sorted = sortedShopping();
   c.innerHTML = '';
   sorted.forEach(it => {
     const el = document.createElement('div');
-    el.className = 'shop-item' + (it.done ? ' done' : '');
+    el.className = 'shop-item' + (it.done ? ' done' : '') + (!it.done && it.inCart ? ' in-cart' : '');
+    el.dataset.sid = it.id;
     el.innerHTML = `
+      <span class="drag-h" title="Ziehen zum Verschieben">⠿</span>
       <div class="shop-chk ${it.done?'done':''}" onclick="toggleShop('${it.id}')" title="Als gekauft markieren & einlagern"></div>
       <span class="shop-emoji">${it.emoji}</span>
       <span class="shop-name">${it.name}</span>
+      ${!it.done && it.inCart ? '<span class="cart-tag" title="Am Handy abgehakt">🛒 im Wagen</span>' : ''}
       <span class="shop-qty">×${it.qty}</span>
       <button class="icon-btn" onclick="removeShop('${it.id}')">✕</button>
     `;
     c.appendChild(el);
   });
+  attachShopDrag(c, applyShopOrder, c.closest('.sec-body') || null);
 }
 
 /* ══ TASKS & POINT SYSTEM (MULTI-PERSON) ════════════════════════ */
@@ -2316,7 +2403,7 @@ function getNextWeekday(fromDateStr, targetDay) {
   while (d.getDay() !== targetDay) {
     d.setDate(d.getDate() + 1);
   }
-  return d.toISOString().split('T')[0];
+  return ymd(d);
 }
 
 function getNextBiweeklyDay(fromDateStr, targetDay) {
@@ -2330,7 +2417,7 @@ function getNextBiweeklyDay(fromDateStr, targetDay) {
     }
     d.setDate(d.getDate() + 7);
   }
-  return d.toISOString().split('T')[0];
+  return ymd(d);
 }
 
 function getNextFirstWeekdayOfMonth(fromDateStr, targetDay) {
@@ -2341,14 +2428,14 @@ function getNextFirstWeekdayOfMonth(fromDateStr, targetDay) {
   while (d.getDay() !== targetDay) {
     d.setDate(d.getDate() + 1);
   }
-  if (d.toISOString().split('T')[0] <= fromDateStr) {
+  if (ymd(d) <= fromDateStr) {
     month += 1;
     d = new Date(year, month, 1);
     while (d.getDay() !== targetDay) {
       d.setDate(d.getDate() + 1);
     }
   }
-  return d.toISOString().split('T')[0];
+  return ymd(d);
 }
 
 function getNextLastWeekdayOfMonth(fromDateStr, targetDay) {
@@ -2359,33 +2446,33 @@ function getNextLastWeekdayOfMonth(fromDateStr, targetDay) {
   while (d.getDay() !== targetDay) {
     d.setDate(d.getDate() - 1);
   }
-  if (d.toISOString().split('T')[0] <= fromDateStr) {
+  if (ymd(d) <= fromDateStr) {
     month += 1;
     d = new Date(year, month + 1, 0);
     while (d.getDay() !== targetDay) {
       d.setDate(d.getDate() - 1);
     }
   }
-  return d.toISOString().split('T')[0];
+  return ymd(d);
 }
 
 function advDate(dateStr, rhythm, rhythmDay){
   const targetDay = (rhythmDay !== undefined && rhythmDay !== null) ? parseInt(rhythmDay) : 1;
   const d = new Date(dateStr + 'T00:00:00');
   switch(rhythm){
-    case 'daily':               d.setDate(d.getDate()+1);  return d.toISOString().split('T')[0];
-    case 'every2d':             d.setDate(d.getDate()+2);  return d.toISOString().split('T')[0];
-    case 'twice_weekly':        d.setDate(d.getDate()+4);  return d.toISOString().split('T')[0];
-    case 'weekly':              d.setDate(d.getDate()+7);  return d.toISOString().split('T')[0];
-    case 'biweekly':            d.setDate(d.getDate()+14); return d.toISOString().split('T')[0];
-    case 'monthly':             d.setMonth(d.getMonth()+1);return d.toISOString().split('T')[0];
-    case 'quarterly':           d.setMonth(d.getMonth()+3);return d.toISOString().split('T')[0];
-    case 'biannual':            d.setMonth(d.getMonth()+6);return d.toISOString().split('T')[0];
+    case 'daily':               d.setDate(d.getDate()+1);  return ymd(d);
+    case 'every2d':             d.setDate(d.getDate()+2);  return ymd(d);
+    case 'twice_weekly':        d.setDate(d.getDate()+4);  return ymd(d);
+    case 'weekly':              d.setDate(d.getDate()+7);  return ymd(d);
+    case 'biweekly':            d.setDate(d.getDate()+14); return ymd(d);
+    case 'monthly':             d.setMonth(d.getMonth()+1);return ymd(d);
+    case 'quarterly':           d.setMonth(d.getMonth()+3);return ymd(d);
+    case 'biannual':            d.setMonth(d.getMonth()+6);return ymd(d);
     case 'weekday':             return getNextWeekday(dateStr, targetDay);
     case 'biweekly_day':        return getNextBiweeklyDay(dateStr, targetDay);
     case 'first_weekday_month': return getNextFirstWeekdayOfMonth(dateStr, targetDay);
     case 'last_weekday_month':  return getNextLastWeekdayOfMonth(dateStr, targetDay);
-    default:                    d.setDate(d.getDate()+7);  return d.toISOString().split('T')[0];
+    default:                    d.setDate(d.getDate()+7);  return ymd(d);
   }
 }
 
@@ -2412,7 +2499,7 @@ function handleWeekdaySelectChange(){
     while(d.getDay() !== targetDay){
       d.setDate(d.getDate() + 1);
     }
-    startInp.value = d.toISOString().split('T')[0];
+    startInp.value = ymd(d);
   }
 }
 
@@ -2775,6 +2862,16 @@ function renderKacheln(){
 }
 
 /* ══ RENDER TASKS & BREAKDOWN ═══════════════════════════════════ */
+// Farb-Status einer Aufgabe: grey = anstehend, blue = 1 Tag vorher, yellow = heute fällig, red = überfällig
+function taskDueState(dateStr){
+  if(!dateStr) return 'yellow';
+  const t = td();
+  if(dateStr < t) return 'red';
+  if(dateStr === t) return 'yellow';
+  if(dateStr === addDays(t, 1)) return 'blue';
+  return 'grey';
+}
+
 function renderTasks(){
   renderRecurring();
   renderOnce();
@@ -2798,7 +2895,7 @@ function renderRecurring(){
     const overdue = !doneToday && !isGreyedOut && task.naechste && task.naechste < todayStr;
 
     const el = document.createElement('div');
-    el.className = 'task-card' + (doneToday ? ' today-done' : isGreyedOut ? ' greyed-out' : overdue ? ' overdue' : '');
+    el.className = 'task-card' + (doneToday ? ' today-done' : (isGreyedOut ? ' greyed-out' : '') + ' st-' + taskDueState(task.naechste));
 
     if(doneToday){
       // Completed today
@@ -2874,7 +2971,7 @@ function renderOnce(){
   pending.forEach(task => {
     const overdue = task.faellig && task.faellig < todayStr;
     const el = document.createElement('div');
-    el.className = 'task-card' + (overdue ? ' overdue' : '');
+    el.className = 'task-card st-' + taskDueState(task.faellig);
     el.onclick = () => openCompleteDialog(task.id,'once');
     const dLabel = task.faellig ? (task.faellig === todayStr ? 'Heute fällig' : overdue ? `Überfällig seit ${fmtD(task.faellig)}` : `Fällig: ${fmtD(task.faellig)}`) : '–';
     el.innerHTML = `

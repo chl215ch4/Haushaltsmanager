@@ -53,10 +53,12 @@
   .content{
     flex:1;overflow-y:auto;overflow-x:hidden;
     -webkit-overflow-scrolling:touch;
-    padding-bottom:calc(var(--nav-h) + var(--safe-bottom) + 8px);
+    min-height:0;
   }
   .tab-pane{display:none;padding:12px 14px}
   .tab-pane.active{display:block}
+  /* Spacer so the last items are never hidden behind the bottom nav / FAB */
+  .tab-pane::after{content:'';display:block;height:calc(var(--nav-h) + var(--safe-bottom) + 96px)}
 
   /* ── BOTTOM NAV ─────────────────────────────── */
   .bottom-nav{
@@ -159,6 +161,11 @@
     padding:13px 14px;margin-bottom:8px;transition:all var(--tr);
   }
   .shop-item.done{opacity:.5}
+  .shop-item.done .shop-name{text-decoration:line-through}
+  .shop-item.in-cart{opacity:.42;filter:grayscale(.7)}
+  .shop-item.in-cart .shop-name{text-decoration:line-through}
+  .shop-item.dragging{opacity:.9;filter:none;border-color:var(--acc);box-shadow:0 8px 22px rgba(0,0,0,.5);position:relative;z-index:5}
+  .drag-h{touch-action:none;user-select:none;-webkit-user-select:none;color:var(--tx2);font-size:20px;padding:4px 2px 4px 0;flex-shrink:0;line-height:1;cursor:grab}
   .shop-chk{
     width:24px;height:24px;border-radius:50%;border:2px solid var(--brd);
     flex-shrink:0;cursor:pointer;display:flex;align-items:center;
@@ -181,6 +188,16 @@
   .task-item.greyed-out{opacity:.42;filter:grayscale(0.65);border-style:dashed;background:var(--surf)}
   .task-item.greyed-out:active{transform:scale(.98);opacity:.6}
   .task-item.overdue{border-color:rgba(239,68,68,.4);background:rgba(239,68,68,.04)}
+  /* Status colours: grau = anstehend, blau = 1 Tag vorher, gelb = heute, rot = überfällig */
+  .task-item.st-grey{border-left:4px solid #6b7280}
+  .task-item.st-blue{border-left:4px solid #3b82f6;border-color:rgba(59,130,246,.55);background:rgba(59,130,246,.09)}
+  .task-item.st-yellow{border-left:4px solid #f59e0b;border-color:rgba(245,158,11,.55);background:rgba(245,158,11,.09)}
+  .task-item.st-red{border-left:4px solid #ef4444;border-color:rgba(239,68,68,.55);background:rgba(239,68,68,.09)}
+  .task-edit-btn{background:var(--surf2);border:1px solid var(--brd);color:var(--tx);border-radius:8px;font-size:14px;padding:6px 8px;cursor:pointer;flex-shrink:0;line-height:1}
+  .sec-add{background:var(--surf2);border:1px solid var(--brd);color:var(--acc2);border-radius:8px;font-size:12px;font-weight:700;padding:3px 10px;cursor:pointer;font-family:inherit}
+  .sec-add.active{background:var(--acc);color:#fff;border-color:var(--acc)}
+  .kachel.edit-mode{border-style:dashed;border-color:var(--acc)}
+  .kachel-add{border-style:dashed;color:var(--acc2);font-size:26px}
   .task-em{font-size:26px;flex-shrink:0}
   .task-info{flex:1;min-width:0}
   .task-name{font-size:14px;font-weight:700}
@@ -420,20 +437,27 @@
     <!-- Quick Kacheln -->
     <div class="sec-hdr">
       <span class="sec-title">⚡ Schnellaufgaben</span>
+      <button class="sec-add" id="kachel-edit-toggle-m" onclick="toggleKachelEditM()">✏️ Bearbeiten</button>
     </div>
     <div class="kacheln-wrap" id="kacheln-m"></div>
 
     <!-- Recurring -->
     <div class="sec-hdr">
       <span class="sec-title">🔁 Wiederkehrend</span>
-      <span class="sec-badge" id="rec-count"></span>
+      <div style="display:flex;gap:6px;align-items:center">
+        <span class="sec-badge" id="rec-count"></span>
+        <button class="sec-add" onclick="openTaskEditorM('recurring')">＋ Neu</button>
+      </div>
     </div>
     <div id="rec-tasks-m"></div>
 
     <!-- Once -->
     <div class="sec-hdr">
       <span class="sec-title">📌 Einmalig</span>
-      <span class="sec-badge" id="once-count"></span>
+      <div style="display:flex;gap:6px;align-items:center">
+        <span class="sec-badge" id="once-count"></span>
+        <button class="sec-add" onclick="openTaskEditorM('once')">＋ Neu</button>
+      </div>
     </div>
     <div id="once-tasks-m"></div>
 
@@ -812,15 +836,29 @@
       </select>
     </div>
 
-    <div class="form-grp">
+    <div class="form-grp" id="et-m-date-grp">
       <label id="et-m-date-lbl">Nächstes Fälligkeitsdatum</label>
       <input type="date" id="et-m-date" />
     </div>
 
     <div class="modal-acts">
-      <button class="btn btn-primary btn-lg" onclick="saveEditTaskM()">💾 Speichern</button>
+      <button class="btn btn-primary btn-lg" id="et-m-save-btn" onclick="saveEditTaskM()">💾 Speichern</button>
       <button class="btn btn-danger btn-lg" id="et-m-del-btn" onclick="deleteTaskM()">🗑️ Aufgabe löschen</button>
       <button class="btn btn-ghost btn-lg" onclick="closeSheet('sh-edit-task-m')">Abbrechen</button>
+    </div>
+  </div>
+</div>
+
+<!-- NEUE AUFGABE: AUSWAHL -->
+<div class="overlay" id="sh-new-task-choice">
+  <div class="sheet">
+    <div class="sheet-handle"></div>
+    <div class="sheet-title">➕ Was möchtest du anlegen?</div>
+    <div class="modal-acts" style="margin-top:0">
+      <button class="btn btn-secondary btn-lg" onclick="closeSheet('sh-new-task-choice'); openTaskEditorM('recurring')">🔁 Wiederkehrende Aufgabe</button>
+      <button class="btn btn-secondary btn-lg" onclick="closeSheet('sh-new-task-choice'); openTaskEditorM('once')">📌 Einmal-Aufgabe</button>
+      <button class="btn btn-secondary btn-lg" onclick="closeSheet('sh-new-task-choice'); openTaskEditorM('tile')">⚡ Schnellaufgabe (Kachel)</button>
+      <button class="btn btn-ghost btn-lg" onclick="closeSheet('sh-new-task-choice')">Abbrechen</button>
     </div>
   </div>
 </div>
@@ -897,6 +935,7 @@
 <script>
 'use strict';
 
+function ymd(d){ return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0'); }
 /* ══ VIEW MODE ROUTING (Mobile <-> Tablet) ═════════════════════ */
 function switchToTablet() {
   localStorage.setItem('household_preferred_view', 'tablet');
@@ -933,8 +972,8 @@ function switchToMobile() {
 
 /* ── UTILS ────────────────────────────────────────── */
 const uid  = () => Math.random().toString(36).slice(2,10) + Date.now().toString(36);
-const td   = () => new Date().toISOString().split('T')[0];
-const mk   = () => new Date().toISOString().slice(0,7);
+const td   = () => ymd(new Date());
+const mk   = () => ymd(new Date()).slice(0,7);
 const ld   = (k,d) => { try{ const v=localStorage.getItem(k); return v?JSON.parse(v):d; }catch{ return d; } };
 const sv   = (k,v) => { try{ localStorage.setItem(k,JSON.stringify(v)); }catch{} };
 
@@ -1120,6 +1159,16 @@ function mergeDbObj(data){
           localItem.updatedAt = rs.updatedAt;
         } else {
           localItem.qty = Math.max(localItem.qty || 1, rs.qty || 1);
+        }
+        // Manual sort order (last writer wins)
+        if((rs.orderAt || 0) > (localItem.orderAt || 0)){
+          localItem.sortOrder = rs.sortOrder;
+          localItem.orderAt = rs.orderAt;
+        }
+        // "Im Wagen" flag (last writer wins)
+        if((rs.cartAt || 0) > (localItem.cartAt || 0)){
+          localItem.inCart = !!rs.inCart;
+          localItem.cartAt = rs.cartAt;
         }
       } else {
         shopping.push(rs);
@@ -1398,7 +1447,7 @@ function fabAction(){
   if(_currentTab==='dashboard') openSheet('sh-erfassen');
   else if(_currentTab==='bestand') openSheet('sh-erfassen');
   else if(_currentTab==='einkauf') openSheet('sh-add-shop');
-  else if(_currentTab==='aufgaben') toast('Aufgaben werden in der Desktop-App angelegt','warn');
+  else if(_currentTab==='aufgaben') openSheet('sh-new-task-choice');
 }
 
 /* ── SHEET HELPERS ────────────────────────────────── */
@@ -1601,11 +1650,71 @@ function entnehmenM(batchId, e){
 }
 
 /* ── RENDER: EINKAUF ──────────────────────────────── */
+let _shopDragging = false;
+
+function sortedShopping(){
+  // Manual order (sortOrder); items without order keep insertion order at the end. Bought items last.
+  return shopping
+    .map((s, i) => ({ s, k: (typeof s.sortOrder === 'number') ? s.sortOrder : 1e6 + i }))
+    .sort((a, b) => (Number(!!a.s.done) - Number(!!b.s.done)) || (a.k - b.k))
+    .map(x => x.s);
+}
+
+function applyShopOrder(ids){
+  const now = Date.now();
+  ids.forEach((id, i) => {
+    const s = shopping.find(x => x.id === id);
+    if(s){ s.sortOrder = i; s.orderAt = now; }
+  });
+  persist();
+}
+
+function attachShopDrag(container, onDone, scroller){
+  container.querySelectorAll('.drag-h').forEach(h => {
+    h.addEventListener('pointerdown', ev => {
+      const row = h.closest('[data-sid]');
+      if(!row) return;
+      ev.preventDefault();
+      _shopDragging = true;
+      row.classList.add('dragging');
+      try { h.setPointerCapture(ev.pointerId); } catch(e){}
+      const move = e => {
+        const y = e.clientY;
+        if(scroller){
+          const r = scroller.getBoundingClientRect();
+          const navH = 64;
+          if(y < r.top + 50) scroller.scrollBy(0, -12);
+          else if(y > window.innerHeight - navH - 50) scroller.scrollBy(0, 12);
+        }
+        const rows = [...container.querySelectorAll('[data-sid]')].filter(r => r !== row);
+        let before = null;
+        for(const r of rows){
+          const b = r.getBoundingClientRect();
+          if(y < b.top + b.height / 2){ before = r; break; }
+        }
+        if(before){ if(row.nextSibling !== before) container.insertBefore(row, before); }
+        else if(container.lastElementChild !== row) container.appendChild(row);
+      };
+      const up = () => {
+        h.removeEventListener('pointermove', move);
+        h.removeEventListener('pointerup', up);
+        h.removeEventListener('pointercancel', up);
+        row.classList.remove('dragging');
+        _shopDragging = false;
+        onDone([...container.querySelectorAll('[data-sid]')].map(r => r.dataset.sid));
+      };
+      h.addEventListener('pointermove', move);
+      h.addEventListener('pointerup', up);
+      h.addEventListener('pointercancel', up);
+    });
+  });
+}
+
 function renderEinkauf(){
+  if(_shopDragging) return; // don't rebuild while dragging
   const c = document.getElementById('shopping-list-m');
-  const pending = shopping.filter(s=>!s.done);
-  const done    = shopping.filter(s=>s.done);
-  const all     = [...pending, ...done];
+  const pending = shopping.filter(s=>!s.done && !s.inCart);
+  const all     = sortedShopping();
 
   // Badge
   const badge = document.getElementById('badge-einkauf');
@@ -1620,31 +1729,37 @@ function renderEinkauf(){
     return;
   }
   all.forEach(it=>{
+    const checked = it.done || it.inCart;
     const el = document.createElement('div');
-    el.className = 'shop-item' + (it.done?' done':'');
+    el.className = 'shop-item' + (it.done ? ' done' : it.inCart ? ' in-cart' : '');
+    el.dataset.sid = it.id;
     el.innerHTML = `
-      <div class="shop-chk ${it.done?'done':''}" onclick="toggleShopM('${it.id}')">
-        ${it.done?'✓':''}
+      <span class="drag-h" title="Ziehen zum Verschieben">⠿</span>
+      <div class="shop-chk ${checked?'done':''}" onclick="toggleShopM('${it.id}')">
+        ${checked?'✓':''}
       </div>
-      <span class="shop-em">${it.emoji}</span>
-      <span class="shop-name">${it.name}</span>
+      <span class="shop-em" onclick="toggleShopM('${it.id}')">${it.emoji}</span>
+      <span class="shop-name" onclick="toggleShopM('${it.id}')">${it.name}</span>
       <span class="shop-qty">×${it.qty}</span>
       <button class="shop-del" onclick="removeShopM('${it.id}')">✕</button>
     `;
     c.appendChild(el);
   });
+  attachShopDrag(c, applyShopOrder, document.getElementById('content'));
 }
 
+// Mobile check-off: only marks "im Wagen" (greyed out on mobile, green frame on desktop).
+// The desktop check-off (einlagern) stays unchanged.
 function toggleShopM(id){
   const it = shopping.find(s=>s.id===id);
   if(!it) return;
-  if(!it.done){
-    // Open check-in sheet
-    openShopCheckin(it);
-  } else {
+  if(it.done){
     it.done = false;
-    persist();
+    it.updatedAt = Date.now();
   }
+  it.inCart = !it.inCart;
+  it.cartAt = Date.now();
+  persist();
 }
 
 function openShopCheckin(item){
@@ -1777,13 +1892,13 @@ function renderDashboard(){
       allDueToday.forEach(t => {
         const isOverdue = (t.naechste && t.naechste < today) || (t.faellig && t.faellig < today);
         const el = document.createElement('div');
-        el.className = 'task-item' + (isOverdue ? ' overdue' : '');
+        el.className = 'task-item st-' + taskDueState(t.taskType === 'recurring' ? t.naechste : t.faellig);
         el.style.cursor = 'pointer';
         el.innerHTML = `
           <span class="task-em">${t.emoji}</span>
           <div class="task-info">
             <div class="task-name">${t.name}</div>
-            <div class="task-sub">${t.taskType === 'recurring' ? (RHYTHM_LBL[t.rhythm]||'Wiederkehrend') : 'Einmalig'} · ${isOverdue ? '⚠️ Überfällig' : 'Heute fällig'}</div>
+            <div class="task-sub">${t.taskType === 'recurring' ? getRhythmLabel(t.rhythm, t.rhythmDay) : 'Einmalig'} · ${isOverdue ? '⚠️ Überfällig' : 'Heute fällig'}</div>
           </div>
           <span class="task-pts">+${t.punkte}Pkt</span>
         `;
@@ -1855,6 +1970,9 @@ function renderDashboard(){
 
       const el = document.createElement('div');
       el.className = 'rank-item';
+      el.style.cursor = 'pointer';
+      el.title = 'Tippen zum Punkte anpassen (PIN)';
+      el.onclick = () => openAdjustPtsM(p.id);
       el.innerHTML = `
         <div class="rank-pos">${medal}</div>
         <div style="font-size:24px">${p.emoji}</div>
@@ -1878,25 +1996,284 @@ function renderExpiryM(){
 }
 
 /* ── RENDER: AUFGABEN ─────────────────────────────── */
+const WEEKDAY_NAMES = { 1:'Montag', 2:'Dienstag', 3:'Mittwoch', 4:'Donnerstag', 5:'Freitag', 6:'Samstag', 0:'Sonntag' };
+const CUSTOM_DAY_RHYTHMS = ['weekday','biweekly_day','first_weekday_month','last_weekday_month'];
+
 const RHYTHM_LBL = {
   daily:'Täglich', every2d:'Alle 2 Tage', twice_weekly:'2× pro Woche',
   weekly:'Wöchentlich', biweekly:'Alle 2 Wochen', monthly:'Monatlich',
-  quarterly:'Vierteljährlich', biannual:'Halbjährlich'
+  quarterly:'Vierteljährlich', biannual:'Halbjährlich',
+  weekday:'Jeden Wochentag', biweekly_day:'Jeden 2. Wochentag',
+  first_weekday_month:'Jeden 1. Wochentag im Monat', last_weekday_month:'Jeden letzten Wochentag im Monat'
 };
 
-function advDate(s,r){
-  const d=new Date(s+'T00:00:00');
-  switch(r){
-    case 'daily':       d.setDate(d.getDate()+1);  break;
-    case 'every2d':     d.setDate(d.getDate()+2);  break;
-    case 'twice_weekly':d.setDate(d.getDate()+4);  break;
-    case 'weekly':      d.setDate(d.getDate()+7);  break;
-    case 'biweekly':    d.setDate(d.getDate()+14); break;
-    case 'monthly':     d.setMonth(d.getMonth()+1);break;
-    case 'quarterly':   d.setMonth(d.getMonth()+3);break;
-    case 'biannual':    d.setMonth(d.getMonth()+6);break;
+function addDays(dateStr, n){ const d = new Date(dateStr + 'T00:00:00'); d.setDate(d.getDate() + n); return ymd(d); }
+
+function getRhythmLabel(rhythm, rhythmDay){
+  const dName = WEEKDAY_NAMES[rhythmDay !== undefined && rhythmDay !== null ? rhythmDay : 1] || 'Tag';
+  if(rhythm === 'weekday') return `Jeden ${dName}`;
+  if(rhythm === 'biweekly_day') return `Jeden 2. ${dName}`;
+  if(rhythm === 'first_weekday_month') return `Jeden 1. ${dName} im Monat`;
+  if(rhythm === 'last_weekday_month') return `Jeden letzten ${dName} im Monat`;
+  return RHYTHM_LBL[rhythm] || rhythm || 'Wöchentlich';
+}
+
+function getNextWeekday(fromDateStr, targetDay){
+  const d = new Date(fromDateStr + 'T00:00:00');
+  d.setDate(d.getDate() + 1);
+  while(d.getDay() !== targetDay) d.setDate(d.getDate() + 1);
+  return ymd(d);
+}
+function getNextBiweeklyDay(fromDateStr, targetDay){
+  const d = new Date(fromDateStr + 'T00:00:00');
+  if(d.getDay() === targetDay){ d.setDate(d.getDate() + 14); }
+  else {
+    d.setDate(d.getDate() + 1);
+    while(d.getDay() !== targetDay) d.setDate(d.getDate() + 1);
+    d.setDate(d.getDate() + 7);
   }
-  return d.toISOString().split('T')[0];
+  return ymd(d);
+}
+function getNextFirstWeekdayOfMonth(fromDateStr, targetDay){
+  const fromD = new Date(fromDateStr + 'T00:00:00');
+  let year = fromD.getFullYear(), month = fromD.getMonth();
+  let d = new Date(year, month, 1);
+  while(d.getDay() !== targetDay) d.setDate(d.getDate() + 1);
+  if(ymd(d) <= fromDateStr){
+    month += 1; d = new Date(year, month, 1);
+    while(d.getDay() !== targetDay) d.setDate(d.getDate() + 1);
+  }
+  return ymd(d);
+}
+function getNextLastWeekdayOfMonth(fromDateStr, targetDay){
+  const fromD = new Date(fromDateStr + 'T00:00:00');
+  let year = fromD.getFullYear(), month = fromD.getMonth();
+  let d = new Date(year, month + 1, 0);
+  while(d.getDay() !== targetDay) d.setDate(d.getDate() - 1);
+  if(ymd(d) <= fromDateStr){
+    month += 1; d = new Date(year, month + 1, 0);
+    while(d.getDay() !== targetDay) d.setDate(d.getDate() - 1);
+  }
+  return ymd(d);
+}
+
+function advDate(dateStr, rhythm, rhythmDay){
+  const targetDay = (rhythmDay !== undefined && rhythmDay !== null) ? parseInt(rhythmDay) : 1;
+  const d = new Date(dateStr + 'T00:00:00');
+  switch(rhythm){
+    case 'daily':               d.setDate(d.getDate()+1);  break;
+    case 'every2d':             d.setDate(d.getDate()+2);  break;
+    case 'twice_weekly':        d.setDate(d.getDate()+4);  break;
+    case 'weekly':              d.setDate(d.getDate()+7);  break;
+    case 'biweekly':            d.setDate(d.getDate()+14); break;
+    case 'monthly':             d.setMonth(d.getMonth()+1);break;
+    case 'quarterly':           d.setMonth(d.getMonth()+3);break;
+    case 'biannual':            d.setMonth(d.getMonth()+6);break;
+    case 'weekday':             return getNextWeekday(dateStr, targetDay);
+    case 'biweekly_day':        return getNextBiweeklyDay(dateStr, targetDay);
+    case 'first_weekday_month': return getNextFirstWeekdayOfMonth(dateStr, targetDay);
+    case 'last_weekday_month':  return getNextLastWeekdayOfMonth(dateStr, targetDay);
+    default:                    d.setDate(d.getDate()+7);  break;
+  }
+  return ymd(d);
+}
+
+// Farb-Status: grey = anstehend, blue = 1 Tag vorher, yellow = heute fällig, red = überfällig
+function taskDueState(dateStr){
+  if(!dateStr) return 'yellow';
+  const t = td();
+  if(dateStr < t) return 'red';
+  if(dateStr === t) return 'yellow';
+  if(dateStr === addDays(t, 1)) return 'blue';
+  return 'grey';
+}
+// Wiederkehrende Aufgaben bleiben bis 1 Tag vor Fälligkeit ausgegraut (gesperrt)
+function isRecGreyedOut(t){
+  const today = td();
+  return t.lastCompleted !== today && !!t.naechste && today < addDays(t.naechste, -1);
+}
+
+/* ── PIN ──────────────────────────────────────────── */
+let _pinCallbackM = null;
+function requestPinM(title, subtitle, onSuccess){
+  _pinCallbackM = onSuccess;
+  document.getElementById('pin-m-title').textContent = title || '🔒 PIN erforderlich';
+  document.getElementById('pin-m-sub').textContent = subtitle || 'Bitte 4-stelligen Sicherheits-PIN eingeben:';
+  const inp = document.getElementById('pin-m-input');
+  inp.value = '';
+  openSheet('sh-pin-dialog-m');
+  setTimeout(()=>inp.focus(), 150);
+}
+function submitPinM(){
+  const inp = document.getElementById('pin-m-input');
+  if(inp.value.trim() !== (adminPin || '0000')){
+    toast('❌ Falscher PIN!','err');
+    inp.value = ''; inp.focus();
+    return;
+  }
+  closeSheet('sh-pin-dialog-m');
+  const cb = _pinCallbackM; _pinCallbackM = null;
+  if(cb) cb();
+}
+function openChangePinModalM(){
+  ['cp-m-curr','cp-m-new','cp-m-confirm'].forEach(id => document.getElementById(id).value = '');
+  openSheet('sh-change-pin-m');
+}
+function saveChangePinM(){
+  const cur = document.getElementById('cp-m-curr').value.trim();
+  const np  = document.getElementById('cp-m-new').value.trim();
+  const cf  = document.getElementById('cp-m-confirm').value.trim();
+  if(cur !== (adminPin || '0000')){ toast('❌ Aktueller PIN ist falsch','err'); return; }
+  if(!/^\d{4}$/.test(np)){ toast('⚠️ Neuer PIN muss 4 Ziffern haben','warn'); return; }
+  if(np !== cf){ toast('⚠️ PINs stimmen nicht überein','warn'); return; }
+  adminPin = np;
+  persist(); closeSheet('sh-change-pin-m');
+  toast('✅ PIN geändert');
+}
+
+/* ── PUNKTE ANPASSEN (PIN-geschützt) ─────────────── */
+function openAdjustPtsM(personId){
+  const p = persons.find(x => x.id === personId); if(!p) return;
+  requestPinM('🔒 Punkte anpassen', `Punkte für ${p.emoji} ${p.name} anpassen erfordert die PIN-Eingabe:`, () => {
+    document.getElementById('ap-m-person-id').value = p.id;
+    document.getElementById('ap-m-title').textContent = `⚡ Punkte für ${p.emoji} ${p.name}`;
+    document.getElementById('ap-m-delta').value = '';
+    document.getElementById('ap-m-reason').value = '';
+    openSheet('sh-adjust-pts-m');
+  });
+}
+function saveAdjustPtsM(){
+  const personId = document.getElementById('ap-m-person-id').value;
+  const delta = parseInt(document.getElementById('ap-m-delta').value);
+  const reason = document.getElementById('ap-m-reason').value.trim();
+  if(isNaN(delta) || delta === 0){ toast('Bitte eine Zahl ungleich 0 angeben','warn'); return; }
+  if(!reason){ toast('Bitte eine Begründung eingeben','warn'); return; }
+  points[personId] = (points[personId] || 0) + delta;
+  pointAdjustments.unshift({ id: uid(), personId, delta, reason, date: td() });
+  persist(); closeSheet('sh-adjust-pts-m');
+  toast(`✅ ${delta>=0?'+':''}${delta} Punkte gebucht`);
+}
+
+/* ── AUFGABEN-EDITOR (Neu / Bearbeiten / Löschen) ── */
+function handleRhythmChangeM(){
+  const r = document.getElementById('et-m-rhythm').value;
+  const isCustom = CUSTOM_DAY_RHYTHMS.includes(r);
+  document.getElementById('et-m-weekday-grp').style.display = isCustom ? '' : 'none';
+  if(isCustom){
+    const v = document.getElementById('et-m-date').value;
+    if(v) document.getElementById('et-m-weekday').value = new Date(v + 'T00:00:00').getDay();
+  }
+}
+function handleWeekdaySelectChangeM(){
+  const target = parseInt(document.getElementById('et-m-weekday').value);
+  const inp = document.getElementById('et-m-date');
+  const d = new Date((inp.value || td()) + 'T00:00:00');
+  while(d.getDay() !== target) d.setDate(d.getDate() + 1);
+  inp.value = ymd(d);
+}
+
+// type: 'recurring' | 'once' | 'tile'; id empty => create new
+function openTaskEditorM(type, id){
+  const isRec = type === 'recurring', isTile = type === 'tile';
+  const src = isRec ? recurringTasks : isTile ? quickTiles : onceTasks;
+  const task = id ? src.find(t => t.id === id) : null;
+  if(id && !task) return;
+
+  document.getElementById('et-m-id').value = id || '';
+  document.getElementById('et-m-type').value = type;
+  const kind = isRec ? 'Wiederkehrende Aufgabe' : isTile ? 'Schnellaufgabe' : 'Einmal-Aufgabe';
+  document.getElementById('et-m-title').textContent = (task ? '✏️ ' : '➕ ') + kind + (task ? ' bearbeiten' : '');
+  document.getElementById('et-m-name').value = task ? task.name : '';
+  document.getElementById('et-m-emoji').value = task ? (task.emoji || '') : (isTile ? '⚡' : '🧹');
+  document.getElementById('et-m-pts').value = task ? task.punkte : (isTile ? 3 : 5);
+
+  document.getElementById('et-m-rhythm-grp').style.display = isRec ? '' : 'none';
+  document.getElementById('et-m-date-grp').style.display = isTile ? 'none' : '';
+  document.getElementById('et-m-weekday-grp').style.display = 'none';
+
+  if(isRec){
+    document.getElementById('et-m-rhythm').value = task ? (task.rhythm || 'weekly') : 'weekly';
+    document.getElementById('et-m-date').value = task ? (task.naechste || td()) : td();
+    document.getElementById('et-m-date-lbl').textContent = task ? 'Nächstes Fälligkeitsdatum' : 'Erste Fälligkeit';
+    const isCustom = CUSTOM_DAY_RHYTHMS.includes(document.getElementById('et-m-rhythm').value);
+    document.getElementById('et-m-weekday-grp').style.display = isCustom ? '' : 'none';
+    const wd = (task && task.rhythmDay !== undefined && task.rhythmDay !== null)
+      ? task.rhythmDay
+      : new Date(document.getElementById('et-m-date').value + 'T00:00:00').getDay();
+    document.getElementById('et-m-weekday').value = wd;
+  } else if(!isTile){
+    document.getElementById('et-m-date').value = task ? (task.faellig || '') : td();
+    document.getElementById('et-m-date-lbl').textContent = 'Fälligkeitsdatum';
+  }
+
+  document.getElementById('et-m-del-btn').style.display = task ? '' : 'none';
+  document.getElementById('et-m-del-btn').textContent = isTile ? '🗑️ Kachel löschen' : '🗑️ Aufgabe löschen';
+  document.getElementById('et-m-save-btn').textContent = task ? '💾 Speichern' : '➕ Erstellen';
+  openSheet('sh-edit-task-m');
+}
+
+// Edit an existing task – greyed-out recurring tasks require the PIN (same as desktop)
+function editTaskM(id, type, e){
+  if(e) e.stopPropagation();
+  if(type === 'recurring'){
+    const t = recurringTasks.find(x => x.id === id);
+    if(t && isRecGreyedOut(t)){
+      requestPinM('🔒 Aufgabe bearbeiten', `Diese Aufgabe ist erst am ${fmtD(t.naechste)} fällig. PIN eingeben zum Bearbeiten oder Löschen:`, () => openTaskEditorM('recurring', id));
+      return;
+    }
+  }
+  openTaskEditorM(type, id);
+}
+
+function saveEditTaskM(){
+  const id   = document.getElementById('et-m-id').value;
+  const type = document.getElementById('et-m-type').value;
+  const name = document.getElementById('et-m-name').value.trim();
+  const emoji = document.getElementById('et-m-emoji').value.trim() || (type === 'tile' ? '⚡' : '🧹');
+  const pts  = parseInt(document.getElementById('et-m-pts').value) || (type === 'tile' ? 3 : 5);
+  const date = document.getElementById('et-m-date').value || td();
+  if(!name){ toast('Bitte Namen eingeben','warn'); return; }
+
+  if(type === 'recurring'){
+    const rhythm = document.getElementById('et-m-rhythm').value;
+    const rhythmDay = CUSTOM_DAY_RHYTHMS.includes(rhythm) ? parseInt(document.getElementById('et-m-weekday').value) : null;
+    const t = id ? recurringTasks.find(x => x.id === id) : null;
+    if(t){ t.name = name; t.emoji = emoji; t.punkte = pts; t.rhythm = rhythm; t.rhythmDay = rhythmDay; t.naechste = date; }
+    else recurringTasks.push({ id:uid(), name, emoji, rhythm, rhythmDay, punkte:pts, naechste:date, lastCompleted:null });
+  } else if(type === 'once'){
+    const t = id ? onceTasks.find(x => x.id === id) : null;
+    if(t){ t.name = name; t.emoji = emoji; t.punkte = pts; t.faellig = date; }
+    else onceTasks.push({ id:uid(), name, emoji, faellig:date, punkte:pts, done:false, doneVon:null, doneAm:null });
+  } else {
+    const t = id ? quickTiles.find(x => x.id === id) : null;
+    if(t){ t.name = name; t.emoji = emoji; t.punkte = pts; }
+    else quickTiles.push({ id:uid(), emoji, name, punkte:pts });
+  }
+  persist(); closeSheet('sh-edit-task-m');
+  toast(id ? `✅ „${name}“ aktualisiert` : `✅ „${name}“ erstellt`);
+}
+
+function deleteTaskM(){
+  const id   = document.getElementById('et-m-id').value;
+  const type = document.getElementById('et-m-type').value;
+  if(!id) return;
+  const name = document.getElementById('et-m-name').value;
+  if(!confirm(`„${name}“ wirklich löschen?`)) return;
+  deletedIds[id] = Date.now();
+  if(type === 'recurring') recurringTasks = recurringTasks.filter(t => t.id !== id);
+  else if(type === 'once') onceTasks = onceTasks.filter(t => t.id !== id);
+  else quickTiles = quickTiles.filter(t => t.id !== id);
+  persist(); closeSheet('sh-edit-task-m');
+  toast('🗑️ Gelöscht','warn');
+}
+
+let _kachelEditModeM = false;
+function toggleKachelEditM(){
+  _kachelEditModeM = !_kachelEditModeM;
+  const b = document.getElementById('kachel-edit-toggle-m');
+  b.classList.toggle('active', _kachelEditModeM);
+  b.textContent = _kachelEditModeM ? '✓ Fertig' : '✏️ Bearbeiten';
+  renderAufgaben();
 }
 
 function renderAufgaben(){
@@ -1907,33 +2284,48 @@ function renderAufgaben(){
   kg.innerHTML='';
   quickTiles.forEach(t=>{
     const k=document.createElement('div');
-    k.className='kachel';
+    k.className='kachel' + (_kachelEditModeM ? ' edit-mode' : '');
     k.innerHTML=`<span class="kachel-em">${t.emoji}</span><span class="kachel-nm">${t.name}</span>`;
-    k.onclick=()=>fireKachelM(t);
+    k.onclick=()=> _kachelEditModeM ? openTaskEditorM('tile', t.id) : fireKachelM(t);
     kg.appendChild(k);
   });
+  const addK = document.createElement('div');
+  addK.className = 'kachel kachel-add';
+  addK.textContent = '＋';
+  addK.onclick = () => openTaskEditorM('tile');
+  kg.appendChild(addK);
 
-  // Recurring
+  // Recurring (sorted by due date)
   const rc = document.getElementById('rec-tasks-m');
   rc.innerHTML='';
-  const recDue = recurringTasks.filter(t=>t.naechste<=today);
-  const recFut = recurringTasks.filter(t=>t.naechste>today);
+  const recSorted = [...recurringTasks].sort((a,b)=>(a.naechste||'z').localeCompare(b.naechste||'z'));
+  const recDue = recurringTasks.filter(t=>t.lastCompleted!==today && t.naechste<=today);
   document.getElementById('rec-count').textContent = recDue.length ? recDue.length+' fällig' : '';
 
-  [...recDue, ...recFut].forEach(t=>{
+  recSorted.forEach(t=>{
     const isToday = t.lastCompleted===today;
-    const overdue = !isToday && t.naechste<today;
+    const greyed  = isRecGreyedOut(t);
+    const state   = taskDueState(t.naechste);
     const el=document.createElement('div');
-    el.className='task-item'+(isToday?' done-today':overdue?' overdue':'');
+    el.className='task-item' + (isToday ? ' done-today' : (greyed ? ' greyed-out' : '') + ' st-' + state);
+    const dLabel = isToday ? `✓ Heute erledigt · Wieder am ${fmtD(t.naechste)}`
+      : greyed ? `🔒 Erst am ${fmtD(t.naechste)} fällig`
+      : state === 'red' ? `⚠️ Überfällig seit ${fmtD(t.naechste)}`
+      : state === 'yellow' ? 'Heute fällig'
+      : state === 'blue' ? `Morgen fällig (${fmtD(t.naechste)})`
+      : `Fällig: ${fmtD(t.naechste)}`;
     el.innerHTML=`
       <span class="task-em">${t.emoji}</span>
       <div class="task-info">
-        <div class="task-name">${t.name}</div>
-        <div class="task-sub">${RHYTHM_LBL[t.rhythm]||t.rhythm} · Fällig: ${fmtD(t.naechste)}</div>
+        <div class="task-name">${t.name}${greyed?' <span style="font-size:11px;opacity:.7">🔒</span>':''}</div>
+        <div class="task-sub">${getRhythmLabel(t.rhythm, t.rhythmDay)} · ${dLabel}</div>
       </div>
       ${isToday?'<span class="task-done-badge">✓ Erledigt</span>':`<span class="task-pts">+${t.punkte}Pkt</span>`}
+      ${isToday?'':`<button class="task-edit-btn" onclick="editTaskM('${t.id}','recurring',event)" title="Bearbeiten">✏️</button>`}
     `;
-    if(!isToday) el.onclick=()=>openCompleteM(t.id,'recurring');
+    if(isToday){ /* nothing */ }
+    else if(greyed) el.onclick=()=>editTaskM(t.id,'recurring');
+    else el.onclick=()=>openCompleteM(t.id,'recurring');
     rc.appendChild(el);
   });
   if(!recurringTasks.length) rc.innerHTML='<div class="empty" style="padding:20px"><div class="empty-ic" style="font-size:28px">🔁</div><div class="empty-tx">Keine wiederkehrenden Aufgaben</div></div>';
@@ -1944,17 +2336,22 @@ function renderAufgaben(){
   const open = onceTasks.filter(t=>!t.done);
   document.getElementById('once-count').textContent = open.length ? open.length+' offen' : '';
   open.sort((a,b)=>(a.faellig||'9999').localeCompare(b.faellig||'9999')).forEach(t=>{
-    const d = t.faellig ? daysUntil(t.faellig) : null;
-    const overdue = d!==null && d<0;
+    const state = taskDueState(t.faellig);
     const el=document.createElement('div');
-    el.className='task-item'+(overdue?' overdue':'');
+    el.className='task-item st-' + state;
+    const dLabel = !t.faellig ? 'Kein Datum'
+      : state === 'red' ? `⚠️ Überfällig seit ${fmtD(t.faellig)}`
+      : state === 'yellow' ? 'Heute fällig'
+      : state === 'blue' ? `Morgen fällig (${fmtD(t.faellig)})`
+      : `Fällig: ${fmtD(t.faellig)}`;
     el.innerHTML=`
       <span class="task-em">${t.emoji}</span>
       <div class="task-info">
         <div class="task-name">${t.name}</div>
-        <div class="task-sub">${t.faellig?'Fällig: '+fmtD(t.faellig):'Kein Datum'}${overdue?' ⚠️':''}</div>
+        <div class="task-sub">${dLabel}</div>
       </div>
       <span class="task-pts">+${t.punkte}Pkt</span>
+      <button class="task-edit-btn" onclick="editTaskM('${t.id}','once',event)" title="Bearbeiten">✏️</button>
     `;
     el.onclick=()=>openCompleteM(t.id,'once');
     oc.appendChild(el);
@@ -2053,7 +2450,7 @@ function doCompleteTaskM(){
   // Advance or remove
   if(type==='recurring'){
     task.lastCompleted=td();
-    task.naechste=advDate(td(),task.rhythm);
+    task.naechste=advDate(task.naechste && task.naechste >= td() ? task.naechste : td(), task.rhythm, task.rhythmDay);
   } else {
     task.done=true; task.doneVon=[..._ctMPersons]; task.doneAm=td();
   }
@@ -2136,9 +2533,10 @@ function saveNewProdM(){
   const {mhd,kaufdatum,shelfLife}=getDateM('np');
   if(!name){ toast('Bitte Namen eingeben','warn'); return; }
   productMap[code]={barcode:code, name, emoji, location:loc, defaultShelfLife:shelfLife||null};
-  inventory.push({id:uid(), barcode:code, name, emoji, location:loc, qty, mhd, kaufdatum, shelfLife});
+  inventory.push({id:uid(), barcode:code, name, emoji, location:loc, qty, mhd, kaufdatum, shelfLife, updatedAt:Date.now()});
+  const removedShop = removeMatchingShoppingItemsM(code, name);
   persist(); closeSheet('sh-new-prod');
-  toast(`✅ ${emoji} ${name} erfasst`);
+  toast(`✅ ${emoji} ${name} erfasst` + (removedShop.length ? ` & „${removedShop[0]}“ von Einkaufsliste entfernt` : ''));
 }
 
 function saveExistProdM(){
@@ -2148,9 +2546,28 @@ function saveExistProdM(){
   const {mhd,kaufdatum,shelfLife}=getDateM('ep');
   const p=productMap[code]; if(!p) return;
   if(shelfLife&&!p.defaultShelfLife) p.defaultShelfLife=shelfLife;
-  inventory.push({id:uid(), barcode:code, name:p.name, emoji:p.emoji, location:loc, qty, mhd, kaufdatum, shelfLife});
+  inventory.push({id:uid(), barcode:code, name:p.name, emoji:p.emoji, location:loc, qty, mhd, kaufdatum, shelfLife, updatedAt:Date.now()});
+  const removedShop = removeMatchingShoppingItemsM(code, p.name);
   persist(); closeSheet('sh-exist-prod');
-  toast(`✅ ${p.emoji} ${p.name} erfasst`);
+  toast(`✅ ${p.emoji} ${p.name} erfasst` + (removedShop.length ? ` & „${removedShop[0]}“ von Einkaufsliste entfernt` : ''));
+}
+
+/* ── SCHNELLERFASSUNG KACHELN (shared erfassenTiles with desktop) ── */
+function renderErfTilesM(){
+  const grp = document.getElementById('erf-tiles-m-grp');
+  const wrap = document.getElementById('erf-kacheln-m');
+  if(!grp || !wrap) return;
+  const tiles = erfassenTiles.filter(t => t && t.barcode && productMap[t.barcode]);
+  grp.style.display = tiles.length ? '' : 'none';
+  wrap.innerHTML = '';
+  tiles.forEach(t => {
+    const p = productMap[t.barcode];
+    const k = document.createElement('div');
+    k.className = 'kachel';
+    k.innerHTML = `<span class="kachel-em">${t.emoji || p.emoji}</span><span class="kachel-nm">${p.name || t.label || ''}</span>`;
+    k.onclick = () => { closeSheet('sh-erfassen'); openExistProdM(t.barcode); };
+    wrap.appendChild(k);
+  });
 }
 
 /* ── DATE MODE HELPERS ────────────────────────────── */
@@ -2183,7 +2600,7 @@ function calcMhdM(prefix){
   const kauf=kaufEl.value; const days=parseInt(shelfEl.value)||0;
   if(!kauf||!days){ calcEl.textContent=''; return; }
   const d=new Date(kauf+'T00:00:00'); d.setDate(d.getDate()+days);
-  calcEl.textContent='→ Berechnetes MHD: '+fmtD(d.toISOString().split('T')[0]);
+  calcEl.textContent='→ Berechnetes MHD: '+fmtD(ymd(d));
 }
 
 function getDateM(prefix){
@@ -2196,7 +2613,7 @@ function getDateM(prefix){
     const kauf=(document.getElementById(`${prefix}-m-kaufdate`)||document.getElementById(`${prefix}-kaufdate`)).value||null;
     const shelf=parseInt((document.getElementById(`${prefix}-m-shelf`)||document.getElementById(`${prefix}-shelf`)).value)||null;
     let mhd=null;
-    if(kauf&&shelf){ const d=new Date(kauf+'T00:00:00'); d.setDate(d.getDate()+shelf); mhd=d.toISOString().split('T')[0]; }
+    if(kauf&&shelf){ const d=new Date(kauf+'T00:00:00'); d.setDate(d.getDate()+shelf); mhd=ymd(d); }
     return {mhd, kaufdatum:kauf, shelfLife:shelf};
   }
 }
@@ -2226,6 +2643,7 @@ function renderAll(){
   renderBestand();
   renderEinkauf();
   renderAufgaben();
+  renderErfTilesM();
 }
 
 /* ── INIT & AUTO-SYNC LISTENERS ───────────────────── */
@@ -2266,7 +2684,7 @@ setInterval(()=>{
 
 // 3. Listen for localStorage changes (same-device, other tab)
 window.addEventListener('storage', e=>{
-  if(['inventory','shopping','recurringTasks','onceTasks','points','completionLog','pointAdjustments','productMap','quickTiles','erfassenTiles','deletedIds'].includes(e.key)){
+  if(['inventory','shopping','recurringTasks','onceTasks','points','completionLog','pointAdjustments','productMap','quickTiles','erfassenTiles','deletedIds','productGroups','adminPin'].includes(e.key)){
     inventory        = ld('inventory',        []);
     shopping         = ld('shopping',         []);
     recurringTasks   = ld('recurringTasks',   []);
@@ -2278,6 +2696,8 @@ window.addEventListener('storage', e=>{
     erfassenTiles    = ld('erfassenTiles',    []);
     deletedIds       = ld('deletedIds',       {});
     points           = ld('points',           {});
+    productGroups    = ld('productGroups',    []);
+    adminPin         = ld('adminPin',         '0000');
     renderAll();
   }
 });
