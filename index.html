@@ -1134,8 +1134,13 @@ function doPost(e){
 <script>
 function ymd(d){ return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0'); }
 /* ══ VIEW MODE ROUTING (Mobile <-> Tablet) ═════════════════════ */
-function switchToMobile() {
+async function switchToMobile() {
   localStorage.setItem('household_preferred_view', 'mobile');
+  if(_liveSyncTimer !== null){
+    clearTimeout(_liveSyncTimer);
+    _liveSyncTimer = null;
+    try { await syncCloud(false); } catch(e){}
+  }
   window.location.href = 'mobile.html';
 }
 
@@ -1211,21 +1216,31 @@ let adminPin       = ld('adminPin',       '0000');
 let calEmbedUrl    = ld('calEmbedUrl',   '');
 let cloudSyncUrl   = ld('cloudSyncUrl',  '');
 
-/* ══ LIVE-SAVE & CONFLICT-FREE SYNC LOGIC ═══════════════════════ */
-let _liveSyncTimer      = null;
-let _isLiveSyncing      = false;
-let _isFetchingCloud    = false;
-let _lastSilentSyncRun  = 0;
-let _localModifiedTime  = ld('_localModifiedTime', Date.now());
-let _lastSyncTime       = ld('_lastSyncTime', 0);
+/* ══ LIVE-SAVE & TWO-WAY CONFLICT-FREE SYNC ENGINE ══════════════ */
+let _liveSyncTimer     = null;
+let _syncInProgress    = false;
+let _syncAgainQueued   = false;
+let _liveSyncStartedAt = 0;
+let _localModifiedTime = ld('_localModifiedTime', Date.now());
+let _lastSyncTime      = ld('_lastSyncTime', 0);
+
+function cleanGoogleUrl(u){
+  if(!u) return '';
+  u = u.trim();
+  const m = u.match(/src="([^"]+)"/);
+  if(m) u = m[1];
+  if(u.includes('/edit')){
+    u = u.replace(/\/edit.*$/, '/exec');
+  }
+  return u;
+}
+const cleanUrl = cleanGoogleUrl;
 
 function updateSyncStatusUI(status){
   const btnEl = document.getElementById('cloud-sync-status-btn');
-  const dotEl  = document.getElementById('sync-dot-icon');
+  const dotEl = document.getElementById('sync-dot-icon');
   if(!dotEl) return;
-
   dotEl.className = 'sync-dot';
-
   if(!cloudSyncUrl){
     if(btnEl) btnEl.title = 'Google Sheets Sync: Offline (Klicken zum Einrichten)';
     dotEl.className = 'sync-dot';
@@ -1240,77 +1255,74 @@ function updateSyncStatusUI(status){
     dotEl.className = 'sync-dot error';
   }
 }
+const setSyncUI = updateSyncStatusUI;
 
-function queueLiveSync(){
-  if(!cloudSyncUrl) return;
-  updateSyncStatusUI('syncing');
-  clearTimeout(_liveSyncTimer);
-  _liveSyncTimer = setTimeout(async () => {
-    _liveSyncTimer = null;
-    await executeLiveSave();
-  }, 600); // 600ms debounce
-}
-
-// fetch with timeout – prevents hanging requests (e.g. app in background) from blocking sync forever
-function fetchT(url, opts = {}, ms = 15000){
+// fetch with timeout – prevents hanging requests from blocking sync
+function fetchT(url, opts = {}, ms = 5000){
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), ms);
   return fetch(url, { ...opts, signal: ctrl.signal }).finally(() => clearTimeout(t));
 }
-let _liveSyncStartedAt = 0, _fetchStartedAt = 0, _saveAgain = false;
-// Watchdog: release sync locks that have been stuck for too long
+
+// Watchdog: release stuck sync flags
 function resetStuckSyncFlags(){
   const now = Date.now();
-  if(_isLiveSyncing && now - _liveSyncStartedAt > 30000) _isLiveSyncing = false;
-  if(_isFetchingCloud && now - _fetchStartedAt > 30000) _isFetchingCloud = false;
+  if(_syncInProgress && now - _liveSyncStartedAt > 30000){
+    _syncInProgress = false;
+  }
 }
 
-async function executeLiveSave(){
-  if(!cloudSyncUrl) return;
-  resetStuckSyncFlags();
-  if(_isLiveSyncing){ _saveAgain = true; return; }
-  _isLiveSyncing = true;
-  _liveSyncStartedAt = Date.now();
-  updateSyncStatusUI('syncing');
-
-  const cleanUrl = cleanGoogleUrl(cloudSyncUrl);
-  const savedTime = _localModifiedTime;
-  const payload = JSON.stringify(getAllDatabaseObject());
-  let ok = false;
-
-  try {
-    // Send with text/plain to avoid CORS preflight OPTIONS in Google Apps Script!
-    await fetchT(cleanUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: payload,
-      redirect: 'follow'
-    });
-    ok = true;
-  } catch(err){
-    console.warn('Live save standard fetch failed, fallback with no-cors:', err);
+// Robust JSON unwrap for plain objects, stringified JSON, and JSONP
+function parseCloudPayload(raw){
+  if(!raw) return null;
+  let data = raw;
+  if(typeof data === 'string'){
+    data = data.replace(/^[\w_$]+\s*\(/, '').replace(/\)\s*;?\s*$/, '').trim();
+    try { data = JSON.parse(data); } catch(e){ return null; }
+  }
+  while(typeof data === 'string'){
     try {
-      await fetchT(cleanUrl, {
-        method: 'POST',
-        mode: 'no-cors',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: payload
-      });
-      ok = true;
-    } catch(err2){
-      console.error('Live sync error:', err2);
-      updateSyncStatusUI('error');
+      const next = JSON.parse(data);
+      if(next && typeof next === 'object') data = next;
+      else break;
+    } catch(e){ break; }
+  }
+  if(data && typeof data === 'object' && (data.inventory || data.productMap || data.persons || data.shopping || data.recurringTasks)){
+    return data;
+  }
+  return null;
+}
+
+// JSONP fallback for CORS-restricted browser environments
+function fetchViaJsonp(url){
+  return new Promise((resolve, reject) => {
+    const cbName = 'gs_cb_' + Date.now() + '_' + Math.floor(Math.random()*10000);
+    const script = document.createElement('script');
+    const sep = url.includes('?') ? '&' : '?';
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error('JSONP Timeout'));
+    }, 5000);
+
+    function cleanup(){
+      clearTimeout(timer);
+      delete window[cbName];
+      if(script.parentNode) script.parentNode.removeChild(script);
     }
-  } finally {
-    _isLiveSyncing = false;
-  }
-  if(ok){
-    _lastSyncTime = Math.max(_lastSyncTime, savedTime);
-    sv('_lastSyncTime', _lastSyncTime);
-    updateSyncStatusUI('online');
-    // Changes made while uploading → upload again
-    if(_saveAgain || _localModifiedTime > savedTime){ _saveAgain = false; queueLiveSync(); }
-  }
+
+    window[cbName] = function(data){
+      cleanup();
+      resolve(data);
+    };
+
+    script.src = `${url}${sep}callback=${cbName}&_t=${Date.now()}`;
+    script.onerror = () => {
+      cleanup();
+      reject(new Error('JSONP Script Error'));
+    };
+
+    document.head.appendChild(script);
+  });
 }
 
 function persist(skipLiveSync = false, keepTime = false){
@@ -1353,8 +1365,9 @@ function getAllDatabaseObject(){
     productGroups, adminPin, calEmbedUrl, cloudSyncUrl
   };
 }
+const getAllDbObj = getAllDatabaseObject;
 
-/* ══ INTELLIGENT MERGE (PREVENTS DATA OVERWRITING & RESURRECTION) ═════════════ */
+/* ══ INTELLIGENT CONFLICT-FREE MERGE ═════════════════════════════ */
 function mergeDatabaseObject(data){
   if(!data || typeof data !== 'object') return false;
 
@@ -1401,7 +1414,7 @@ function mergeDatabaseObject(data){
     const localBatchMap = new Map(inventory.map(b => [b.id, b]));
 
     data.inventory.forEach(rb => {
-      if(deletedIds[rb.id] || (rb.qty || 0) <= 0) return; // Do not revive deleted batches!
+      if(deletedIds[rb.id] || (rb.qty || 0) <= 0) return;
 
       if(localBatchMap.has(rb.id)){
         const lb = localBatchMap.get(rb.id);
@@ -1436,26 +1449,42 @@ function mergeDatabaseObject(data){
     const localShopMap = new Map(shopping.map(s => [s.id, s]));
 
     data.shopping.forEach(rs => {
-      if(deletedIds[rs.id]) return; // Do not revive deleted shopping items!
+      if(deletedIds[rs.id]) return;
 
-      const localItem = localShopMap.get(rs.id) || shopping.find(s => (rs.barcode && s.barcode === rs.barcode) || s.name.toLowerCase() === rs.name.toLowerCase());
+      const localItem = localShopMap.get(rs.id) || shopping.find(s => 
+        (rs.barcode && s.barcode === rs.barcode) || 
+        (s.name && rs.name && s.name.trim().toLowerCase() === rs.name.trim().toLowerCase())
+      );
+
       if(localItem){
+        // In-cart status (mobile check-off vs desktop): last writer wins by cartAt
+        if((rs.cartAt || 0) > (localItem.cartAt || 0)){
+          localItem.inCart = !!rs.inCart;
+          localItem.cartAt = rs.cartAt;
+        }
+        // Done status (desktop check-in / bought):
+        if(rs.done && !localItem.done){
+          localItem.done = true;
+          localItem.updatedAt = Math.max(localItem.updatedAt || 0, rs.updatedAt || 0);
+        } else if(!rs.done && localItem.done){
+          if((rs.updatedAt || 0) > (localItem.updatedAt || 0)){
+            localItem.done = false;
+            localItem.updatedAt = rs.updatedAt;
+          }
+        }
+        // Quantity & details:
         if((rs.updatedAt || 0) > (localItem.updatedAt || 0)){
           localItem.qty = rs.qty;
-          localItem.done = rs.done;
+          localItem.name = rs.name || localItem.name;
+          localItem.emoji = rs.emoji || localItem.emoji;
           localItem.updatedAt = rs.updatedAt;
         } else {
           localItem.qty = Math.max(localItem.qty || 1, rs.qty || 1);
         }
-        // Manual sort order (last writer wins)
+        // Manual sort order:
         if((rs.orderAt || 0) > (localItem.orderAt || 0)){
           localItem.sortOrder = rs.sortOrder;
           localItem.orderAt = rs.orderAt;
-        }
-        // "Im Wagen" flag set from mobile (last writer wins)
-        if((rs.cartAt || 0) > (localItem.cartAt || 0)){
-          localItem.inCart = !!rs.inCart;
-          localItem.cartAt = rs.cartAt;
         }
       } else {
         shopping.push(rs);
@@ -1475,11 +1504,36 @@ function mergeDatabaseObject(data){
       const lt = localRecMap.get(rt.id);
       if(!lt){
         recurringTasks.push(rt);
-      } else if((rt.updatedAt || 0) > (lt.updatedAt || 0)){
-        Object.assign(lt, rt); // newer edit / completion from the other device
-      } else if((rt.lastCompleted || '') > (lt.lastCompleted || '')){
-        lt.lastCompleted = rt.lastCompleted;
-        lt.naechste = rt.naechste;
+      } else {
+        const remoteUpdated   = rt.updatedAt || 0;
+        const localUpdated    = lt.updatedAt || 0;
+        const remoteCompleted = rt.lastCompleted || '';
+        const localCompleted  = lt.lastCompleted || '';
+
+        // Prioritize newer completion date
+        if(remoteCompleted > localCompleted){
+          lt.lastCompleted = remoteCompleted;
+          lt.naechste = rt.naechste;
+          lt.updatedAt = Math.max(localUpdated, remoteUpdated);
+        } else if(remoteCompleted === localCompleted && remoteCompleted !== ''){
+          if((rt.naechste || '') > (lt.naechste || '')){
+            lt.naechste = rt.naechste;
+          }
+        }
+
+        // Apply remote edits if remote updatedAt is newer
+        if(remoteUpdated > localUpdated){
+          lt.name = rt.name || lt.name;
+          lt.emoji = rt.emoji || lt.emoji;
+          lt.punkte = rt.punkte !== undefined ? rt.punkte : lt.punkte;
+          lt.rhythm = rt.rhythm || lt.rhythm;
+          lt.rhythmDay = rt.rhythmDay !== undefined ? rt.rhythmDay : lt.rhythmDay;
+          if(remoteCompleted >= localCompleted){
+            lt.naechste = rt.naechste || lt.naechste;
+            lt.lastCompleted = rt.lastCompleted || lt.lastCompleted;
+          }
+          lt.updatedAt = remoteUpdated;
+        }
       }
     });
   }
@@ -1491,13 +1545,30 @@ function mergeDatabaseObject(data){
       const lt = localOnceMap.get(ot.id);
       if(!lt){
         onceTasks.push(ot);
-      } else if((ot.updatedAt || 0) > (lt.updatedAt || 0)){
-        Object.assign(lt, ot); // newer edit from the other device
       } else {
-        if(ot.done){
+        const remoteUpdated = ot.updatedAt || 0;
+        const localUpdated  = lt.updatedAt || 0;
+
+        // If remote marked it as completed:
+        if(ot.done && !lt.done){
           lt.done = true;
           lt.doneVon = ot.doneVon || lt.doneVon;
           lt.doneAm = ot.doneAm || lt.doneAm;
+          lt.updatedAt = Math.max(localUpdated, remoteUpdated);
+        }
+
+        // If remote has newer edit:
+        if(remoteUpdated > localUpdated){
+          lt.name = ot.name || lt.name;
+          lt.emoji = ot.emoji || lt.emoji;
+          lt.punkte = ot.punkte !== undefined ? ot.punkte : lt.punkte;
+          lt.faellig = ot.faellig || lt.faellig;
+          if(ot.done){
+            lt.done = true;
+            lt.doneVon = ot.doneVon || lt.doneVon;
+            lt.doneAm = ot.doneAm || lt.doneAm;
+          }
+          lt.updatedAt = remoteUpdated;
         }
       }
     });
@@ -1594,14 +1665,9 @@ function mergeDatabaseObject(data){
   }
   sv('_localModifiedTime', _localModifiedTime);
 
-  persist(true, true); // Don't re-trigger live sync, keep timestamps
+  persist(true, true);
   renderAll();
   updateSyncStatusUI('online');
-
-  // If local had unpushed changes while remote also changed, push merged state now!
-  if(localChangedSinceLastSync){
-    queueLiveSync();
-  }
 
   return true;
 }
@@ -1610,6 +1676,147 @@ function loadDatabaseObject(data){
   if(!data || typeof data !== 'object') throw new Error('Ungültiges Datenbankformat');
   mergeDatabaseObject(data);
 }
+
+/* ══ TWO-WAY SYNC (PULL -> MERGE -> PUSH) ═══════════════════════ */
+async function syncCloud(isManual = false){
+  const url = cleanGoogleUrl(document.getElementById('cs-url-input')?.value || cloudSyncUrl);
+  if(!url){
+    if(isManual) toast('Bitte zuerst eine Web-App URL eingeben', 'warn');
+    updateSyncStatusUI('offline');
+    return false;
+  }
+  if(url.includes('docs.google.com/spreadsheets/')){
+    if(isManual) alert('Achtung: Du hast die Tabellen-Adresse (docs.google.com/spreadsheets/...) eingegeben!\n\nFür den Sync wird die Web-App-URL aus Apps Script benötigt (sie endet auf /exec).');
+    return false;
+  }
+
+  cloudSyncUrl = url;
+  sv('cloudSyncUrl', cloudSyncUrl);
+
+  resetStuckSyncFlags();
+  if(_syncInProgress){
+    _syncAgainQueued = true;
+    return;
+  }
+
+  _syncInProgress = true;
+  _liveSyncStartedAt = Date.now();
+  updateSyncStatusUI('syncing');
+  if(isManual) toast('⏳ Synchronisiere mit Google Sheets…');
+
+  let success = false;
+  try {
+    const now = Date.now();
+    let fetchedData = null;
+
+    // 1. PULL: Fast direct fetch (4s timeout)
+    try {
+      const res = await fetchT(url + (url.includes('?') ? '&' : '?') + '_t=' + now, {
+        method: 'GET',
+        redirect: 'follow',
+        headers: { 'Accept': 'application/json, text/plain, */*' }
+      }, 4000);
+      if(res.ok){
+        const text = await res.text();
+        fetchedData = parseCloudPayload(text);
+      }
+    } catch(fetchErr){
+      // Try JSONP fallback
+    }
+
+    // 2. PULL FALLBACK: JSONP (5s timeout)
+    if(!fetchedData){
+      try {
+        const rawJsonp = await fetchViaJsonp(url);
+        fetchedData = parseCloudPayload(rawJsonp);
+      } catch(jsonpErr){
+        // Pull failed
+      }
+    }
+
+    // 3. MERGE: Apply remote data to local state
+    const hadLocalChanges = _localModifiedTime > _lastSyncTime;
+    if(fetchedData){
+      mergeDatabaseObject(fetchedData);
+    }
+
+    // 4. PUSH: If local had changes OR cloud was empty, push merged database
+    if(hadLocalChanges || !fetchedData){
+      const payload = JSON.stringify(getAllDatabaseObject());
+      let pushOk = false;
+      try {
+        await fetchT(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: payload,
+          redirect: 'follow'
+        }, 8000);
+        pushOk = true;
+      } catch(err){
+        try {
+          await fetchT(url, {
+            method: 'POST',
+            mode: 'no-cors',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: payload
+          }, 8000);
+          pushOk = true;
+        } catch(err2){
+          console.warn('Push error:', err2);
+        }
+      }
+
+      if(pushOk){
+        _lastSyncTime = Math.max(_lastSyncTime, _localModifiedTime, Date.now());
+        _localModifiedTime = _lastSyncTime;
+        sv('_lastSyncTime', _lastSyncTime);
+        sv('_localModifiedTime', _localModifiedTime);
+        success = true;
+      }
+    } else {
+      // Pull only was sufficient
+      if(fetchedData){
+        _lastSyncTime = Math.max(_lastSyncTime, Date.now());
+        _localModifiedTime = _lastSyncTime;
+        sv('_lastSyncTime', _lastSyncTime);
+        sv('_localModifiedTime', _localModifiedTime);
+        success = true;
+      }
+    }
+
+    if(success){
+      updateSyncStatusUI('online');
+      renderAll();
+      if(isManual) toast('☁️ Erfolgreich synchronisiert!');
+    } else {
+      updateSyncStatusUI('error');
+      if(isManual) toast('❌ Synchronisierung fehlgeschlagen', 'err');
+    }
+  } finally {
+    _syncInProgress = false;
+    if(_syncAgainQueued){
+      _syncAgainQueued = false;
+      setTimeout(() => syncCloud(false), 300);
+    }
+  }
+  return success;
+}
+
+function queueLiveSync(){
+  if(!cloudSyncUrl) return;
+  updateSyncStatusUI('syncing');
+  clearTimeout(_liveSyncTimer);
+  _liveSyncTimer = setTimeout(async () => {
+    _liveSyncTimer = null;
+    await syncCloud(false);
+  }, 400); // 400ms debounce
+}
+
+// Compatibility aliases
+function executeLiveSave(){ return syncCloud(false); }
+function syncDownloadGoogleSheet(isManual){ return syncCloud(isManual); }
+function syncUploadGoogleSheetManually(){ return syncCloud(true); }
+function loadFromCloud(isManual){ return syncCloud(isManual); }
 
 /* ══ MONTHLY RESET ══════════════════════════════════════════════ */
 function checkMonthlyReset(){
@@ -2664,10 +2871,10 @@ function saveTask(){
   } else {
     if(type === 'recurring'){
       const rDay = ['weekday','biweekly_day','first_weekday_month','last_weekday_month'].includes(rhythm) ? rhythmDay : null;
-      recurringTasks.push({ id:uid(), name, emoji:_taskEmoji, rhythm, rhythmDay: rDay, punkte:pts, naechste:start, lastCompleted:null });
+      recurringTasks.push({ id:uid(), name, emoji:_taskEmoji, rhythm, rhythmDay: rDay, punkte:pts, naechste:start, lastCompleted:null, updatedAt:Date.now() });
     } else {
       const due = document.getElementById('nt-due').value || start;
-      onceTasks.push({ id:uid(), name, emoji:_taskEmoji, faellig:due, punkte:pts, done:false, doneVon:null, doneAm:null });
+      onceTasks.push({ id:uid(), name, emoji:_taskEmoji, faellig:due, punkte:pts, done:false, doneVon:null, doneAm:null, updatedAt:Date.now() });
     }
     toast(`✅ Aufgabe „${name}" erstellt`);
   }
@@ -2879,7 +3086,7 @@ function saveKachel(){
 }
 function fireKachel(tile){
   if(_kachelEditMode){ openNewKachel(tile.id); return; }
-  onceTasks.push({ id:uid(), name:tile.name, emoji:tile.emoji, faellig:td(), punkte:tile.punkte, done:false, doneVon:null, doneAm:null });
+  onceTasks.push({ id:uid(), name:tile.name, emoji:tile.emoji, faellig:td(), punkte:tile.punkte, done:false, doneVon:null, doneAm:null, updatedAt:Date.now() });
   persist();
   toast(`📌 ${tile.emoji} ${tile.name} hinzugefügt`);
   renderTasks();
@@ -3842,122 +4049,7 @@ function saveCloudSyncUrl(){
   queueLiveSync();
 }
 
-/* Fallback via dynamic script tag (JSONP) to bypass all CORS limitations */
-function fetchViaJsonp(url){
-  return new Promise((resolve, reject) => {
-    const cbName = 'gs_cb_' + Date.now() + '_' + Math.floor(Math.random()*1000);
-    const script = document.createElement('script');
-    const sep = url.includes('?') ? '&' : '?';
-    const timeout = setTimeout(() => {
-      cleanup();
-      reject(new Error('Zeitüberschreitung beim Laden. Bitte Internet & Berechtigungen prüfen.'));
-    }, 10000);
-
-    function cleanup(){
-      clearTimeout(timeout);
-      delete window[cbName];
-      if(script.parentNode) script.parentNode.removeChild(script);
-    }
-
-    window[cbName] = function(data){
-      cleanup();
-      try {
-        const parsed = typeof data === 'string' ? JSON.parse(data) : data;
-        resolve(parsed);
-      } catch(e){
-        resolve(data);
-      }
-    };
-
-    script.src = `${url}${sep}callback=${cbName}&_t=${Date.now()}`;
-    script.onerror = () => {
-      cleanup();
-      reject(new Error('Konnte Verbindung zu Google Script nicht herstellen.'));
-    };
-
-    document.head.appendChild(script);
-  });
-}
-
-async function syncDownloadGoogleSheet(isManual = true){
-  let url = cleanGoogleUrl(document.getElementById('cs-url-input').value || cloudSyncUrl);
-  if(!url){
-    if(isManual) toast('Bitte zuerst die Web-App URL eingeben', 'warn');
-    return;
-  }
-  if(url.includes('docs.google.com/spreadsheets/')){
-    alert('Achtung: Du hast die Tabellen-Adresse (docs.google.com/spreadsheets/...) eingegeben!\n\nFür den Sync wird die Web-App-URL aus Apps Script benötigt:\n1. Öffne die Tabelle → Erweiterungen → Apps Script\n2. Klicke auf Bereitstellen → Neue Bereitstellung\n3. Wähle Typ "Web-App", Zugriff: "Jeder"\n4. Kopiere die Web-App-URL (sie endet auf /exec)');
-    return;
-  }
-
-  cloudSyncUrl = url;
-  sv('cloudSyncUrl', cloudSyncUrl);
-
-  // If local changes are pending to be uploaded, do not overwrite with stale cloud data
-  if(_liveSyncTimer !== null){
-    if(!isManual) return;
-    clearTimeout(_liveSyncTimer);
-    _liveSyncTimer = null;
-    await executeLiveSave();
-  }
-
-  if(isManual) toast('⏳ Lade Daten aus Google Sheets…');
-  updateSyncStatusUI('syncing');
-
-  let fetchedData = null;
-
-  // 1. Attempt standard fetch
-  try {
-    const res = await fetchT(url + (url.includes('?') ? '&' : '?') + '_t=' + Date.now(), {
-      method: 'GET',
-      redirect: 'follow',
-      headers: { 'Accept': 'application/json, text/plain, */*' }
-    });
-    if(res.ok){
-      const text = await res.text();
-      if(text && text.trim()){
-        fetchedData = JSON.parse(text);
-      }
-    }
-  } catch(fetchErr) {
-    console.warn('Standard fetch failed, trying JSONP fallback:', fetchErr);
-  }
-
-  // 2. Fallback to JSONP (works in browsers even when redirects fail CORS)
-  if(!fetchedData){
-    try {
-      fetchedData = await fetchViaJsonp(url);
-    } catch(jsonpErr){
-      console.warn('JSONP fallback error:', jsonpErr);
-    }
-  }
-
-  if(fetchedData && typeof fetchedData === 'object' && (fetchedData.inventory || fetchedData.productMap || fetchedData.persons)){
-    mergeDatabaseObject(fetchedData);
-    updateSyncStatusUI('online');
-    if(isManual) toast('☁️ Erfolgreich synchronisiert!');
-  } else {
-    updateSyncStatusUI('error');
-    if(isManual){
-      alert('Fehler beim Laden aus Google Sheets: Failed to fetch\n\n' +
-            'Mögliche Ursachen & Lösungen:\n' +
-            '1. Bereitstellung: Bei "Wer hat Zugriff" muss "Jeder" (Anyone) gewählt sein! (Nicht "Nur ich")\n' +
-            '2. Die URL muss auf "/exec" enden (nicht "/edit").\n' +
-            '3. Nach Code-Änderungen in Apps Script immer auf "Bereitstellen → Bereitstellungen verwalten → Bearbeiten → Neue Version" klicken.\n' +
-            '4. Verwende den Code aus der Anleitung im Fenster.');
-    }
-  }
-}
-
-async function syncUploadGoogleSheetManually(){
-  let url = cleanGoogleUrl(document.getElementById('cs-url-input').value || cloudSyncUrl);
-  if(!url){ toast('Bitte zuerst eine Web-App URL eingeben','warn'); return; }
-  cloudSyncUrl = url;
-  persist(true);
-  toast('⏳ Speichere in Google Sheets…');
-  await executeLiveSave();
-  toast('☁️ Erfolgreich in Google Sheets gespeichert!');
-}
+// (Sync handlers moved to unified engine above)
 
 /* ══ RENDER ALL ═════════════════════════════════════════════════ */
 function renderAll(){
@@ -3986,8 +4078,8 @@ if(cloudSyncUrl){
   updateSyncStatusUI('online');
   // Auto-sync load at startup
   setTimeout(() => {
-    syncDownloadGoogleSheet(false);
-  }, 600);
+    syncCloud(false);
+  }, 400);
 } else {
   updateSyncStatusUI('offline');
 }
@@ -3997,12 +4089,9 @@ function onAppResume(){
   if(document.visibilityState !== 'visible') return;
   _shopDragging = false;
   resetStuckSyncFlags();
+  renderAll();
   if(!cloudSyncUrl) return;
-  if(_localModifiedTime > _lastSyncTime && _liveSyncTimer === null && !_isLiveSyncing){
-    queueLiveSync();
-  } else if(!_isLiveSyncing){
-    syncDownloadGoogleSheet(false);
-  }
+  syncCloud(false).catch(()=>{});
 }
 document.addEventListener('visibilitychange', onAppResume);
 window.addEventListener('focus', onAppResume);
@@ -4010,8 +4099,8 @@ window.addEventListener('focus', onAppResume);
 // 2. Periodic background check every 10 seconds (only when tab is active/visible)
 setInterval(() => {
   resetStuckSyncFlags();
-  if (document.visibilityState === 'visible' && cloudSyncUrl && !_isLiveSyncing) {
-    syncDownloadGoogleSheet(false);
+  if (document.visibilityState === 'visible' && cloudSyncUrl && !_syncInProgress) {
+    syncCloud(false).catch(()=>{});
   }
 }, 10000);
 

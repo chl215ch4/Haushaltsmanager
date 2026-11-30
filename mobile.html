@@ -939,8 +939,13 @@
 
 function ymd(d){ return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0'); }
 /* ══ VIEW MODE ROUTING (Mobile <-> Tablet) ═════════════════════ */
-function switchToTablet() {
+async function switchToTablet() {
   localStorage.setItem('household_preferred_view', 'tablet');
+  if(_liveSyncTimer !== null){
+    clearTimeout(_liveSyncTimer);
+    _liveSyncTimer = null;
+    try { await syncCloud(false); } catch(e){}
+  }
   window.location.href = 'index.html';
 }
 
@@ -1021,13 +1026,102 @@ let adminPin        = ld('adminPin',      '0000');
 let calEmbedUrl     = ld('calEmbedUrl',   '');
 let cloudSyncUrl    = ld('cloudSyncUrl',  '');
 
-/* ── PERSIST & CONFLICT-FREE SYNC ──────────────────── */
+/* ── PERSIST & TWO-WAY CONFLICT-FREE SYNC ENGINE ──── */
 let _liveSyncTimer     = null;
-let _isLiveSyncing     = false;
-let _isFetchingCloud   = false;
-let _lastSilentSyncRun = 0;
+let _syncInProgress    = false;
+let _syncAgainQueued   = false;
+let _liveSyncStartedAt = 0;
 let _localModifiedTime = ld('_localModifiedTime', Date.now());
 let _lastSyncTime      = ld('_lastSyncTime', 0);
+
+function cleanUrl(u){
+  if(!u) return '';
+  u = u.trim();
+  const m = u.match(/src="([^"]+)"/);
+  if(m) u = m[1];
+  if(u.includes('/edit')){
+    u = u.replace(/\/edit.*$/, '/exec');
+  }
+  return u;
+}
+const cleanGoogleUrl = cleanUrl;
+
+function setSyncUI(s){
+  const dot  = document.getElementById('sync-dot');
+  const pill = document.getElementById('sync-pill');
+  if(dot) dot.className = 'sync-dot' + (s==='online'?' online':s==='syncing'?' syncing':s==='error'?' error':'');
+  const msg = s==='online'?'Google Sheets: Gespeichert':s==='syncing'?'Google Sheets: Speichert…':s==='error'?'Google Sheets: Sync-Fehler':'Google Sheets: Offline';
+  if(pill) pill.title = msg;
+}
+const updateSyncStatusUI = setSyncUI;
+
+// fetch with timeout – prevents hanging requests from blocking sync
+function fetchT(url, opts = {}, ms = 5000){
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), ms);
+  return fetch(url, { ...opts, signal: ctrl.signal }).finally(() => clearTimeout(t));
+}
+
+// Watchdog: release stuck sync flags
+function resetStuckSyncFlags(){
+  const now = Date.now();
+  if(_syncInProgress && now - _liveSyncStartedAt > 30000){
+    _syncInProgress = false;
+  }
+}
+
+// Robust JSON unwrap for plain objects, stringified JSON, and JSONP
+function parseCloudPayload(raw){
+  if(!raw) return null;
+  let data = raw;
+  if(typeof data === 'string'){
+    data = data.replace(/^[\w_$]+\s*\(/, '').replace(/\)\s*;?\s*$/, '').trim();
+    try { data = JSON.parse(data); } catch(e){ return null; }
+  }
+  while(typeof data === 'string'){
+    try {
+      const next = JSON.parse(data);
+      if(next && typeof next === 'object') data = next;
+      else break;
+    } catch(e){ break; }
+  }
+  if(data && typeof data === 'object' && (data.inventory || data.productMap || data.persons || data.shopping || data.recurringTasks)){
+    return data;
+  }
+  return null;
+}
+
+// JSONP fallback
+function fetchViaJsonp(url){
+  return new Promise((resolve, reject) => {
+    const cbName = 'gs_cb_' + Date.now() + '_' + Math.floor(Math.random()*10000);
+    const script = document.createElement('script');
+    const sep = url.includes('?') ? '&' : '?';
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error('JSONP Timeout'));
+    }, 5000);
+
+    function cleanup(){
+      clearTimeout(timer);
+      delete window[cbName];
+      if(script.parentNode) script.parentNode.removeChild(script);
+    }
+
+    window[cbName] = function(data){
+      cleanup();
+      resolve(data);
+    };
+
+    script.src = `${url}${sep}callback=${cbName}&_t=${Date.now()}`;
+    script.onerror = () => {
+      cleanup();
+      reject(new Error('JSONP Script Error'));
+    };
+
+    document.head.appendChild(script);
+  });
+}
 
 function persist(skipSync=false, keepTime=false){
   if(!keepTime){
@@ -1059,7 +1153,7 @@ function persist(skipSync=false, keepTime=false){
 
 function getAllDbObj(){
   return {
-    version: 3,
+    version: 4,
     lastModified: _localModifiedTime,
     exportedAt: new Date().toISOString(),
     persons, productMap, inventory, shopping,
@@ -1069,8 +1163,9 @@ function getAllDbObj(){
     calEmbedUrl, cloudSyncUrl
   };
 }
+const getAllDatabaseObject = getAllDbObj;
 
-/* ══ INTELLIGENT MERGE (PREVENTS DATA OVERWRITING & RESURRECTION) ═════════════ */
+/* ══ INTELLIGENT CONFLICT-FREE MERGE ═════════════════════════════ */
 function mergeDbObj(data){
   if(!data || typeof data !== 'object') return false;
 
@@ -1101,7 +1196,7 @@ function mergeDbObj(data){
     });
   }
 
-  // 2. Product Catalog: merge maps
+  // 2. Product Catalog: merge maps (keep all items unless deleted)
   if(data.productMap && typeof data.productMap === 'object'){
     for(const [code, p] of Object.entries(data.productMap)){
       if(!deletedIds['PROD_' + code] && !productMap[code]){
@@ -1117,7 +1212,7 @@ function mergeDbObj(data){
     const localBatchMap = new Map(inventory.map(b => [b.id, b]));
 
     data.inventory.forEach(rb => {
-      if(deletedIds[rb.id] || (rb.qty || 0) <= 0) return; // Do not revive deleted batches!
+      if(deletedIds[rb.id] || (rb.qty || 0) <= 0) return;
 
       if(localBatchMap.has(rb.id)){
         const lb = localBatchMap.get(rb.id);
@@ -1152,26 +1247,42 @@ function mergeDbObj(data){
     const localShopMap = new Map(shopping.map(s => [s.id, s]));
 
     data.shopping.forEach(rs => {
-      if(deletedIds[rs.id]) return; // Do not revive deleted shopping items!
+      if(deletedIds[rs.id]) return;
 
-      const localItem = localShopMap.get(rs.id) || shopping.find(s => (rs.barcode && s.barcode === rs.barcode) || s.name.toLowerCase() === rs.name.toLowerCase());
+      const localItem = localShopMap.get(rs.id) || shopping.find(s => 
+        (rs.barcode && s.barcode === rs.barcode) || 
+        (s.name && rs.name && s.name.trim().toLowerCase() === rs.name.trim().toLowerCase())
+      );
+
       if(localItem){
+        // In-cart status (mobile check-off vs desktop): last writer wins by cartAt
+        if((rs.cartAt || 0) > (localItem.cartAt || 0)){
+          localItem.inCart = !!rs.inCart;
+          localItem.cartAt = rs.cartAt;
+        }
+        // Done status (desktop check-in / bought):
+        if(rs.done && !localItem.done){
+          localItem.done = true;
+          localItem.updatedAt = Math.max(localItem.updatedAt || 0, rs.updatedAt || 0);
+        } else if(!rs.done && localItem.done){
+          if((rs.updatedAt || 0) > (localItem.updatedAt || 0)){
+            localItem.done = false;
+            localItem.updatedAt = rs.updatedAt;
+          }
+        }
+        // Quantity & details:
         if((rs.updatedAt || 0) > (localItem.updatedAt || 0)){
           localItem.qty = rs.qty;
-          localItem.done = rs.done;
+          localItem.name = rs.name || localItem.name;
+          localItem.emoji = rs.emoji || localItem.emoji;
           localItem.updatedAt = rs.updatedAt;
         } else {
           localItem.qty = Math.max(localItem.qty || 1, rs.qty || 1);
         }
-        // Manual sort order (last writer wins)
+        // Manual sort order:
         if((rs.orderAt || 0) > (localItem.orderAt || 0)){
           localItem.sortOrder = rs.sortOrder;
           localItem.orderAt = rs.orderAt;
-        }
-        // "Im Wagen" flag (last writer wins)
-        if((rs.cartAt || 0) > (localItem.cartAt || 0)){
-          localItem.inCart = !!rs.inCart;
-          localItem.cartAt = rs.cartAt;
         }
       } else {
         shopping.push(rs);
@@ -1191,11 +1302,36 @@ function mergeDbObj(data){
       const lt = localRecMap.get(rt.id);
       if(!lt){
         recurringTasks.push(rt);
-      } else if((rt.updatedAt || 0) > (lt.updatedAt || 0)){
-        Object.assign(lt, rt); // newer edit / completion from the other device
-      } else if((rt.lastCompleted || '') > (lt.lastCompleted || '')){
-        lt.lastCompleted = rt.lastCompleted;
-        lt.naechste = rt.naechste;
+      } else {
+        const remoteUpdated   = rt.updatedAt || 0;
+        const localUpdated    = lt.updatedAt || 0;
+        const remoteCompleted = rt.lastCompleted || '';
+        const localCompleted  = lt.lastCompleted || '';
+
+        // Prioritize newer completion date
+        if(remoteCompleted > localCompleted){
+          lt.lastCompleted = remoteCompleted;
+          lt.naechste = rt.naechste;
+          lt.updatedAt = Math.max(localUpdated, remoteUpdated);
+        } else if(remoteCompleted === localCompleted && remoteCompleted !== ''){
+          if((rt.naechste || '') > (lt.naechste || '')){
+            lt.naechste = rt.naechste;
+          }
+        }
+
+        // Apply remote edits if remote updatedAt is newer
+        if(remoteUpdated > localUpdated){
+          lt.name = rt.name || lt.name;
+          lt.emoji = rt.emoji || lt.emoji;
+          lt.punkte = rt.punkte !== undefined ? rt.punkte : lt.punkte;
+          lt.rhythm = rt.rhythm || lt.rhythm;
+          lt.rhythmDay = rt.rhythmDay !== undefined ? rt.rhythmDay : lt.rhythmDay;
+          if(remoteCompleted >= localCompleted){
+            lt.naechste = rt.naechste || lt.naechste;
+            lt.lastCompleted = rt.lastCompleted || lt.lastCompleted;
+          }
+          lt.updatedAt = remoteUpdated;
+        }
       }
     });
   }
@@ -1207,13 +1343,30 @@ function mergeDbObj(data){
       const lt = localOnceMap.get(ot.id);
       if(!lt){
         onceTasks.push(ot);
-      } else if((ot.updatedAt || 0) > (lt.updatedAt || 0)){
-        Object.assign(lt, ot); // newer edit from the other device
       } else {
-        if(ot.done){
+        const remoteUpdated = ot.updatedAt || 0;
+        const localUpdated  = lt.updatedAt || 0;
+
+        // If remote marked it as completed:
+        if(ot.done && !lt.done){
           lt.done = true;
           lt.doneVon = ot.doneVon || lt.doneVon;
           lt.doneAm = ot.doneAm || lt.doneAm;
+          lt.updatedAt = Math.max(localUpdated, remoteUpdated);
+        }
+
+        // If remote has newer edit:
+        if(remoteUpdated > localUpdated){
+          lt.name = ot.name || lt.name;
+          lt.emoji = ot.emoji || lt.emoji;
+          lt.punkte = ot.punkte !== undefined ? ot.punkte : lt.punkte;
+          lt.faellig = ot.faellig || lt.faellig;
+          if(ot.done){
+            lt.done = true;
+            lt.doneVon = ot.doneVon || lt.doneVon;
+            lt.doneAm = ot.doneAm || lt.doneAm;
+          }
+          lt.updatedAt = remoteUpdated;
         }
       }
     });
@@ -1314,10 +1467,6 @@ function mergeDbObj(data){
   renderAll();
   setSyncUI('online');
 
-  if(localChangedSinceLastSync){
-    queueLiveSync();
-  }
-
   return true;
 }
 
@@ -1326,19 +1475,125 @@ function loadDbObj(data){
   mergeDbObj(data);
 }
 
-/* ── CLOUD SYNC ───────────────────────────────────── */
-function setSyncUI(s){
-  const dot  = document.getElementById('sync-dot');
-  const pill = document.getElementById('sync-pill');
-  if(dot) dot.className = 'sync-dot' + (s==='online'?' online':s==='syncing'?' syncing':s==='error'?' error':'');
-  const msg = s==='online'?'Google Sheets: Gespeichert':s==='syncing'?'Google Sheets: Speichert…':s==='error'?'Google Sheets: Sync-Fehler':'Google Sheets: Offline';
-  if(pill) pill.title = msg;
-}
+/* ══ TWO-WAY SYNC (PULL -> MERGE -> PUSH) ═══════════════════════ */
+async function syncCloud(isManual = false){
+  const url = cleanUrl(document.getElementById('sync-url-input')?.value || cloudSyncUrl);
+  if(!url){
+    if(isManual) toast('Bitte zuerst eine Web-App URL eintragen', 'warn');
+    setSyncUI('offline');
+    return false;
+  }
 
-function cleanUrl(u){
-  if(!u) return '';
-  const m = u.match(/src="([^"]+)"/);
-  return m ? m[1] : u.trim();
+  cloudSyncUrl = url;
+  sv('cloudSyncUrl', cloudSyncUrl);
+
+  resetStuckSyncFlags();
+  if(_syncInProgress){
+    _syncAgainQueued = true;
+    return;
+  }
+
+  _syncInProgress = true;
+  _liveSyncStartedAt = Date.now();
+  setSyncUI('syncing');
+  if(isManual) toast('⏳ Synchronisiere mit Google Sheets…');
+
+  let success = false;
+  try {
+    const now = Date.now();
+    let fetchedData = null;
+
+    // 1. PULL: Fast direct fetch (4s timeout)
+    try {
+      const res = await fetchT(url + (url.includes('?') ? '&' : '?') + '_=' + now, {
+        method: 'GET',
+        redirect: 'follow',
+        headers: { 'Accept': 'application/json, text/plain, */*' }
+      }, 4000);
+      if(res.ok){
+        const text = await res.text();
+        fetchedData = parseCloudPayload(text);
+      }
+    } catch(fetchErr){
+      // JSONP fallback
+    }
+
+    // 2. PULL FALLBACK: JSONP (5s timeout)
+    if(!fetchedData){
+      try {
+        const rawJsonp = await fetchViaJsonp(url);
+        fetchedData = parseCloudPayload(rawJsonp);
+      } catch(jsonpErr){
+        // Pull failed
+      }
+    }
+
+    // 3. MERGE: Apply remote data to local state
+    const hadLocalChanges = _localModifiedTime > _lastSyncTime;
+    if(fetchedData){
+      mergeDbObj(fetchedData);
+    }
+
+    // 4. PUSH: If local had changes OR cloud was empty, push merged database
+    if(hadLocalChanges || !fetchedData){
+      const payload = JSON.stringify(getAllDbObj());
+      let pushOk = false;
+      try {
+        await fetchT(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: payload,
+          redirect: 'follow'
+        }, 8000);
+        pushOk = true;
+      } catch(err){
+        try {
+          await fetchT(url, {
+            method: 'POST',
+            mode: 'no-cors',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: payload
+          }, 8000);
+          pushOk = true;
+        } catch(err2){
+          console.warn('Push error:', err2);
+        }
+      }
+
+      if(pushOk){
+        _lastSyncTime = Math.max(_lastSyncTime, _localModifiedTime, Date.now());
+        _localModifiedTime = _lastSyncTime;
+        sv('_lastSyncTime', _lastSyncTime);
+        sv('_localModifiedTime', _localModifiedTime);
+        success = true;
+      }
+    } else {
+      // Pull only was sufficient
+      if(fetchedData){
+        _lastSyncTime = Math.max(_lastSyncTime, Date.now());
+        _localModifiedTime = _lastSyncTime;
+        sv('_lastSyncTime', _lastSyncTime);
+        sv('_localModifiedTime', _localModifiedTime);
+        success = true;
+      }
+    }
+
+    if(success){
+      setSyncUI('online');
+      renderAll();
+      if(isManual) toast('☁️ Erfolgreich synchronisiert!');
+    } else {
+      setSyncUI('error');
+      if(isManual) toast('❌ Synchronisierung fehlgeschlagen', 'err');
+    }
+  } finally {
+    _syncInProgress = false;
+    if(_syncAgainQueued){
+      _syncAgainQueued = false;
+      setTimeout(() => syncCloud(false), 300);
+    }
+  }
+  return success;
 }
 
 function queueLiveSync(){
@@ -1347,133 +1602,14 @@ function queueLiveSync(){
   clearTimeout(_liveSyncTimer);
   _liveSyncTimer = setTimeout(async ()=>{
     _liveSyncTimer = null;
-    await executeLiveSave();
-  }, 600);
+    await syncCloud(false);
+  }, 400); // 400ms debounce
 }
 
-// fetch with timeout – prevents hanging requests (e.g. after the app was in background) from blocking sync forever
-function fetchT(url, opts = {}, ms = 15000){
-  const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), ms);
-  return fetch(url, { ...opts, signal: ctrl.signal }).finally(() => clearTimeout(t));
-}
-let _liveSyncStartedAt = 0, _fetchStartedAt = 0, _saveAgain = false;
-// Watchdog: release sync locks that have been stuck for too long
-function resetStuckSyncFlags(){
-  const now = Date.now();
-  if(_isLiveSyncing && now - _liveSyncStartedAt > 30000) _isLiveSyncing = false;
-  if(_isFetchingCloud && now - _fetchStartedAt > 30000) _isFetchingCloud = false;
-}
+// Compatibility aliases
+function executeLiveSave(){ return syncCloud(false); }
+function loadFromCloud(isManual){ return syncCloud(isManual); }
 
-async function executeLiveSave(){
-  const url = cleanUrl(cloudSyncUrl);
-  if(!url) return;
-  resetStuckSyncFlags();
-  if(_isLiveSyncing){ _saveAgain = true; return; }
-  _isLiveSyncing = true;
-  _liveSyncStartedAt = Date.now();
-  setSyncUI('syncing');
-  const savedTime = _localModifiedTime;
-  const payload = JSON.stringify(getAllDbObj());
-  let ok = false;
-  try{
-    await fetchT(url,{ method:'POST', headers:{'Content-Type':'text/plain;charset=utf-8'}, body:payload, redirect:'follow' });
-    ok = true;
-  } catch(e){
-    try{
-      await fetchT(url,{ method:'POST', mode:'no-cors', headers:{'Content-Type':'text/plain;charset=utf-8'}, body:payload });
-      ok = true;
-    } catch(e2){ setSyncUI('error'); }
-  } finally {
-    _isLiveSyncing = false;
-  }
-  if(ok){
-    _lastSyncTime = Math.max(_lastSyncTime, savedTime);
-    sv('_lastSyncTime', _lastSyncTime);
-    setSyncUI('online');
-    // Changes made while uploading → upload again
-    if(_saveAgain || _localModifiedTime > savedTime){ _saveAgain = false; queueLiveSync(); }
-  }
-}
-
-async function loadFromCloud(isManual = false){
-  const url = cleanUrl(cloudSyncUrl);
-  const now = Date.now();
-  resetStuckSyncFlags();
-  if(!url || _isLiveSyncing || _isFetchingCloud) return;
-
-  // If local changes are pending to be uploaded, do not overwrite with stale cloud data
-  if(_liveSyncTimer !== null){
-    if(!isManual) return;
-    clearTimeout(_liveSyncTimer);
-    _liveSyncTimer = null;
-    await executeLiveSave();
-  }
-
-  if(!isManual && (now - _lastSilentSyncRun) < 3000) return;
-  _lastSilentSyncRun = now;
-  _isFetchingCloud = true;
-  _fetchStartedAt = now;
-
-  setSyncUI('syncing');
-  if(isManual) toast('⏳ Lade Daten…');
-
-  let fetchedData = null;
-
-  // 1. Fast standard fetch first (4s timeout)
-  try {
-    const res = await fetchT(url + (url.includes('?') ? '&' : '?') + '_=' + now, {
-      method: 'GET',
-      redirect: 'follow',
-      headers: { 'Accept': 'application/json, text/plain, */*' }
-    }, 4000);
-    if(res.ok){
-      const text = await res.text();
-      if(text && text.trim()){
-        const cleaned = text.replace(/^[\w_$]+\s*\(/, '').replace(/\)\s*;?\s*$/, '');
-        fetchedData = JSON.parse(cleaned);
-      }
-    }
-  } catch(fetchErr){
-    // standard fetch failed, try JSONP next
-  }
-
-  // 2. Fallback: JSONP (5s timeout)
-  if(!fetchedData){
-    const cbName = 'mobileJsonpCb_' + now;
-    try {
-      fetchedData = await new Promise((res,rej)=>{
-        const script = document.createElement('script');
-        const timer  = setTimeout(()=>{ cleanup(); rej(new Error('timeout')); }, 5000);
-        function cleanup(){ clearTimeout(timer); script.remove(); delete window[cbName]; }
-        window[cbName] = (data)=>{
-          cleanup();
-          try {
-            const parsed = typeof data === 'string' ? JSON.parse(data) : data;
-            res(parsed);
-          } catch(e){ res(data); }
-        };
-        script.src = url + (url.includes('?')?'&':'?') + 'callback=' + cbName + '&_=' + now;
-        script.onerror = ()=>{ cleanup(); rej(new Error('script error')); };
-        document.head.appendChild(script);
-      });
-    } catch(jsonpErr){
-      console.warn('Sync JSONP error:', jsonpErr);
-    }
-  }
-
-  _isFetchingCloud = false;
-
-  if(fetchedData && typeof fetchedData === 'object' && (fetchedData.inventory || fetchedData.productMap || fetchedData.persons)){
-    mergeDbObj(fetchedData);
-    renderAll();
-    setSyncUI('online');
-    if(isManual) toast('☁️ Erfolgreich synchronisiert!');
-  } else {
-    setSyncUI('error');
-    if(isManual) toast('❌ Laden fehlgeschlagen', 'err');
-  }
-}
 
 /* ── TAB SWITCHING ────────────────────────────────── */
 let _currentTab = 'dashboard';
@@ -2338,11 +2474,11 @@ function saveEditTaskM(){
     const rhythmDay = CUSTOM_DAY_RHYTHMS.includes(rhythm) ? parseInt(document.getElementById('et-m-weekday').value) : null;
     const t = id ? recurringTasks.find(x => x.id === id) : null;
     if(t){ t.name = name; t.emoji = emoji; t.punkte = pts; t.rhythm = rhythm; t.rhythmDay = rhythmDay; t.naechste = date; t.updatedAt = Date.now(); }
-    else recurringTasks.push({ id:uid(), name, emoji, rhythm, rhythmDay, punkte:pts, naechste:date, lastCompleted:null });
+    else recurringTasks.push({ id:uid(), name, emoji, rhythm, rhythmDay, punkte:pts, naechste:date, lastCompleted:null, updatedAt:Date.now() });
   } else if(type === 'once'){
     const t = id ? onceTasks.find(x => x.id === id) : null;
     if(t){ t.name = name; t.emoji = emoji; t.punkte = pts; t.faellig = date; t.updatedAt = Date.now(); }
-    else onceTasks.push({ id:uid(), name, emoji, faellig:date, punkte:pts, done:false, doneVon:null, doneAm:null });
+    else onceTasks.push({ id:uid(), name, emoji, faellig:date, punkte:pts, done:false, doneVon:null, doneAm:null, updatedAt:Date.now() });
   } else {
     const t = id ? quickTiles.find(x => x.id === id) : null;
     if(t){ t.name = name; t.emoji = emoji; t.punkte = pts; t.updatedAt = Date.now(); }
@@ -2573,7 +2709,7 @@ function fireKachelM(tile){
   // Find matching once-task or create
   const existing=onceTasks.find(t=>t.name===tile.name&&!t.done);
   if(existing){ toast(`📌 "${tile.name}" bereits in der Liste`,'warn'); return; }
-  onceTasks.push({ id:uid(), name:tile.name, emoji:tile.emoji, faellig:td(), punkte:tile.punkte, done:false, doneVon:null, doneAm:null });
+  onceTasks.push({ id:uid(), name:tile.name, emoji:tile.emoji, faellig:td(), punkte:tile.punkte, done:false, doneVon:null, doneAm:null, updatedAt:Date.now() });
   persist();
   renderAufgaben();
   renderDashboard();
@@ -2778,21 +2914,17 @@ renderAll();
 
 // Auto-sync on open if URL set
 if(cloudSyncUrl){
-  loadFromCloud(false).catch(()=>{});
+  setTimeout(() => { syncCloud(false).catch(()=>{}); }, 400);
 }
 
 // 1. Instant sync when switching back to app / unlocking phone
 function onAppResume(){
   if(document.visibilityState !== 'visible') return;
-  _shopDragging = false;          // never stay stuck in drag mode after a resume
-  resetStuckSyncFlags();          // release locks of requests frozen while in background
-  renderAll();                    // refresh UI (also date-based task colours)
+  _shopDragging = false;
+  resetStuckSyncFlags();
+  renderAll();
   if(!cloudSyncUrl) return;
-  if(_localModifiedTime > _lastSyncTime && _liveSyncTimer === null && !_isLiveSyncing){
-    queueLiveSync();              // upload changes that did not make it before backgrounding
-  } else {
-    loadFromCloud(false).catch(()=>{});
-  }
+  syncCloud(false).catch(()=>{});
 }
 document.addEventListener('visibilitychange', onAppResume);
 window.addEventListener('focus', onAppResume);
@@ -2800,9 +2932,9 @@ window.addEventListener('pageshow', onAppResume);
 
 // 2. Poll every 10 seconds (only when app is actively open on screen)
 setInterval(()=>{
-  if(document.visibilityState === 'visible' && cloudSyncUrl){
+  if(document.visibilityState === 'visible' && cloudSyncUrl && !_syncInProgress){
     resetStuckSyncFlags();
-    loadFromCloud(false).catch(()=>{});
+    syncCloud(false).catch(()=>{});
   }
 }, 10000);
 
