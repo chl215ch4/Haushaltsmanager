@@ -159,15 +159,17 @@
     display:flex;align-items:center;gap:12px;
     background:var(--surf);border:1px solid var(--brd);border-radius:var(--rs);
     padding:13px 14px;margin-bottom:8px;transition:all var(--tr);
+    cursor:pointer;-webkit-tap-highlight-color:transparent;user-select:none;
   }
+  .shop-item:active{background:rgba(255,255,255,.03)}
   .shop-item.done{opacity:.5}
   .shop-item.done .shop-name{text-decoration:line-through}
   .shop-item.in-cart{opacity:.42;filter:grayscale(.7)}
   .shop-item.in-cart .shop-name{text-decoration:line-through}
   .shop-item.dragging{opacity:.9;filter:none;border-color:var(--acc);box-shadow:0 8px 22px rgba(0,0,0,.5);position:relative;z-index:5}
-  .drag-h{touch-action:none;user-select:none;-webkit-user-select:none;color:var(--tx2);font-size:20px;padding:4px 2px 4px 0;flex-shrink:0;line-height:1;cursor:grab}
+  .drag-h{touch-action:none;user-select:none;-webkit-user-select:none;color:var(--tx2);font-size:20px;padding:6px 6px;margin:-6px 0 -6px -4px;flex-shrink:0;line-height:1;cursor:grab}
   .shop-chk{
-    width:24px;height:24px;border-radius:50%;border:2px solid var(--brd);
+    width:26px;height:26px;border-radius:50%;border:2px solid var(--brd);
     flex-shrink:0;cursor:pointer;display:flex;align-items:center;
     justify-content:center;font-size:14px;transition:all var(--tr);
   }
@@ -175,7 +177,7 @@
   .shop-em{font-size:22px;flex-shrink:0}
   .shop-name{flex:1;font-size:14px;font-weight:600;min-width:0}
   .shop-qty{font-size:12px;color:var(--tx2);flex-shrink:0}
-  .shop-del{background:none;border:none;color:var(--tx2);font-size:18px;cursor:pointer;padding:0 4px;flex-shrink:0}
+  .shop-del{background:none;border:none;color:var(--tx2);font-size:18px;cursor:pointer;padding:6px 8px;margin:-6px -4px -6px 0;flex-shrink:0}
 
   /* ── TASK ITEMS ──────────────────────────────── */
   .task-item{
@@ -1027,9 +1029,11 @@ let _lastSilentSyncRun = 0;
 let _localModifiedTime = ld('_localModifiedTime', Date.now());
 let _lastSyncTime      = ld('_lastSyncTime', 0);
 
-function persist(skipSync=false){
-  _localModifiedTime = Date.now();
-  sv('_localModifiedTime', _localModifiedTime);
+function persist(skipSync=false, keepTime=false){
+  if(!keepTime){
+    _localModifiedTime = Date.now();
+    sv('_localModifiedTime', _localModifiedTime);
+  }
 
   sv('persons',          persons);
   sv('productMap',       productMap);
@@ -1152,7 +1156,6 @@ function mergeDbObj(data){
 
       const localItem = localShopMap.get(rs.id) || shopping.find(s => (rs.barcode && s.barcode === rs.barcode) || s.name.toLowerCase() === rs.name.toLowerCase());
       if(localItem){
-        if(rs.done) localItem.done = true;
         if((rs.updatedAt || 0) > (localItem.updatedAt || 0)){
           localItem.qty = rs.qty;
           localItem.done = rs.done;
@@ -1188,11 +1191,11 @@ function mergeDbObj(data){
       const lt = localRecMap.get(rt.id);
       if(!lt){
         recurringTasks.push(rt);
-      } else {
-        if((rt.lastCompleted || '') > (lt.lastCompleted || '')){
-          lt.lastCompleted = rt.lastCompleted;
-          lt.naechste = rt.naechste;
-        }
+      } else if((rt.updatedAt || 0) > (lt.updatedAt || 0)){
+        Object.assign(lt, rt); // newer edit / completion from the other device
+      } else if((rt.lastCompleted || '') > (lt.lastCompleted || '')){
+        lt.lastCompleted = rt.lastCompleted;
+        lt.naechste = rt.naechste;
       }
     });
   }
@@ -1204,6 +1207,8 @@ function mergeDbObj(data){
       const lt = localOnceMap.get(ot.id);
       if(!lt){
         onceTasks.push(ot);
+      } else if((ot.updatedAt || 0) > (lt.updatedAt || 0)){
+        Object.assign(lt, ot); // newer edit from the other device
       } else {
         if(ot.done){
           lt.done = true;
@@ -1240,7 +1245,15 @@ function mergeDbObj(data){
   // 7. Quick Tiles: union by id
   if(Array.isArray(data.quickTiles)){
     const seenQ = new Set(quickTiles.map(t => t.id));
-    data.quickTiles.forEach(t => { if(!seenQ.has(t.id) && !deletedIds[t.id]) quickTiles.push(t); });
+    data.quickTiles.forEach(t => {
+      if(deletedIds[t.id]) return;
+      if(!seenQ.has(t.id)) quickTiles.push(t);
+      else {
+        const lt = quickTiles.find(x => x.id === t.id);
+        if(lt && (t.updatedAt || 0) > (lt.updatedAt || 0)) Object.assign(lt, t);
+      }
+    });
+    quickTiles = quickTiles.filter(t => !deletedIds[t.id]);
   }
   if(Array.isArray(data.erfassenTiles)){
     const seenE = new Set(erfassenTiles.map(t => t.id));
@@ -1292,10 +1305,12 @@ function mergeDbObj(data){
 
   if(!localChangedSinceLastSync){
     _localModifiedTime = _lastSyncTime;
-    sv('_localModifiedTime', _localModifiedTime);
+  } else {
+    _localModifiedTime = _lastSyncTime + 1; // still has un-uploaded local changes
   }
+  sv('_localModifiedTime', _localModifiedTime);
 
-  persist(true);
+  persist(true, true);
   renderAll();
   setSyncUI('online');
 
@@ -1336,32 +1351,55 @@ function queueLiveSync(){
   }, 600);
 }
 
+// fetch with timeout – prevents hanging requests (e.g. after the app was in background) from blocking sync forever
+function fetchT(url, opts = {}, ms = 15000){
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), ms);
+  return fetch(url, { ...opts, signal: ctrl.signal }).finally(() => clearTimeout(t));
+}
+let _liveSyncStartedAt = 0, _fetchStartedAt = 0, _saveAgain = false;
+// Watchdog: release sync locks that have been stuck for too long
+function resetStuckSyncFlags(){
+  const now = Date.now();
+  if(_isLiveSyncing && now - _liveSyncStartedAt > 30000) _isLiveSyncing = false;
+  if(_isFetchingCloud && now - _fetchStartedAt > 30000) _isFetchingCloud = false;
+}
+
 async function executeLiveSave(){
   const url = cleanUrl(cloudSyncUrl);
-  if(!url || _isLiveSyncing) return;
+  if(!url) return;
+  resetStuckSyncFlags();
+  if(_isLiveSyncing){ _saveAgain = true; return; }
   _isLiveSyncing = true;
+  _liveSyncStartedAt = Date.now();
   setSyncUI('syncing');
+  const savedTime = _localModifiedTime;
   const payload = JSON.stringify(getAllDbObj());
+  let ok = false;
   try{
-    await fetch(url,{ method:'POST', headers:{'Content-Type':'text/plain;charset=utf-8'}, body:payload, redirect:'follow' });
-    _lastSyncTime = _localModifiedTime;
-    sv('_lastSyncTime', _lastSyncTime);
-    setSyncUI('online');
+    await fetchT(url,{ method:'POST', headers:{'Content-Type':'text/plain;charset=utf-8'}, body:payload, redirect:'follow' });
+    ok = true;
   } catch(e){
     try{
-      await fetch(url,{ method:'POST', mode:'no-cors', headers:{'Content-Type':'text/plain;charset=utf-8'}, body:payload });
-      _lastSyncTime = _localModifiedTime;
-      sv('_lastSyncTime', _lastSyncTime);
-      setSyncUI('online');
+      await fetchT(url,{ method:'POST', mode:'no-cors', headers:{'Content-Type':'text/plain;charset=utf-8'}, body:payload });
+      ok = true;
     } catch(e2){ setSyncUI('error'); }
   } finally {
     _isLiveSyncing = false;
+  }
+  if(ok){
+    _lastSyncTime = Math.max(_lastSyncTime, savedTime);
+    sv('_lastSyncTime', _lastSyncTime);
+    setSyncUI('online');
+    // Changes made while uploading → upload again
+    if(_saveAgain || _localModifiedTime > savedTime){ _saveAgain = false; queueLiveSync(); }
   }
 }
 
 async function loadFromCloud(isManual = false){
   const url = cleanUrl(cloudSyncUrl);
   const now = Date.now();
+  resetStuckSyncFlags();
   if(!url || _isLiveSyncing || _isFetchingCloud) return;
 
   // If local changes are pending to be uploaded, do not overwrite with stale cloud data
@@ -1375,46 +1413,60 @@ async function loadFromCloud(isManual = false){
   if(!isManual && (now - _lastSilentSyncRun) < 3000) return;
   _lastSilentSyncRun = now;
   _isFetchingCloud = true;
+  _fetchStartedAt = now;
 
   setSyncUI('syncing');
   if(isManual) toast('⏳ Lade Daten…');
 
   let fetchedData = null;
-  const cbName = 'mobileJsonpCb_' + now;
 
-  // 1. Try JSONP (most reliable in mobile browsers across CORS)
+  // 1. Fast standard fetch first (4s timeout)
   try {
-    fetchedData = await new Promise((res,rej)=>{
-      const script = document.createElement('script');
-      const timer  = setTimeout(()=>{ cleanup(); rej(new Error('timeout')); }, 10000);
-      function cleanup(){ clearTimeout(timer); script.remove(); delete window[cbName]; }
-      window[cbName] = (data)=>{
-        cleanup();
-        try {
-          const parsed = typeof data === 'string' ? JSON.parse(data) : data;
-          res(parsed);
-        } catch(e){ res(data); }
-      };
-      script.src = url + (url.includes('?')?'&':'?') + 'callback=' + cbName + '&_=' + now;
-      script.onerror = ()=>{ cleanup(); rej(new Error('script error')); };
-      document.head.appendChild(script);
-    });
-  } catch(e){
-    // 2. Fallback: standard fetch
-    try {
-      const r = await fetch(url + (url.includes('?')?'&':'?') + '_=' + now);
-      const text = await r.text();
-      const cleaned = text.replace(/^[\w_$]+\s*\(/, '').replace(/\)\s*;?\s*$/, '');
-      fetchedData = JSON.parse(cleaned);
-    } catch(e2){
-      console.warn('Sync fetch error:', e2);
+    const res = await fetchT(url + (url.includes('?') ? '&' : '?') + '_=' + now, {
+      method: 'GET',
+      redirect: 'follow',
+      headers: { 'Accept': 'application/json, text/plain, */*' }
+    }, 4000);
+    if(res.ok){
+      const text = await res.text();
+      if(text && text.trim()){
+        const cleaned = text.replace(/^[\w_$]+\s*\(/, '').replace(/\)\s*;?\s*$/, '');
+        fetchedData = JSON.parse(cleaned);
+      }
     }
-  } finally {
-    _isFetchingCloud = false;
+  } catch(fetchErr){
+    // standard fetch failed, try JSONP next
   }
+
+  // 2. Fallback: JSONP (5s timeout)
+  if(!fetchedData){
+    const cbName = 'mobileJsonpCb_' + now;
+    try {
+      fetchedData = await new Promise((res,rej)=>{
+        const script = document.createElement('script');
+        const timer  = setTimeout(()=>{ cleanup(); rej(new Error('timeout')); }, 5000);
+        function cleanup(){ clearTimeout(timer); script.remove(); delete window[cbName]; }
+        window[cbName] = (data)=>{
+          cleanup();
+          try {
+            const parsed = typeof data === 'string' ? JSON.parse(data) : data;
+            res(parsed);
+          } catch(e){ res(data); }
+        };
+        script.src = url + (url.includes('?')?'&':'?') + 'callback=' + cbName + '&_=' + now;
+        script.onerror = ()=>{ cleanup(); rej(new Error('script error')); };
+        document.head.appendChild(script);
+      });
+    } catch(jsonpErr){
+      console.warn('Sync JSONP error:', jsonpErr);
+    }
+  }
+
+  _isFetchingCloud = false;
 
   if(fetchedData && typeof fetchedData === 'object' && (fetchedData.inventory || fetchedData.productMap || fetchedData.persons)){
     mergeDbObj(fetchedData);
+    renderAll();
     setSyncUI('online');
     if(isManual) toast('☁️ Erfolgreich synchronisiert!');
   } else {
@@ -1441,6 +1493,10 @@ function switchTab(name){
     fab.title = name==='einkauf' ? 'Zur Einkaufsliste hinzufügen' : name==='aufgaben' ? 'Aufgabe hinzufügen' : 'Produkt erfassen';
   }
   document.getElementById('content').scrollTop = 0;
+  if(name === 'dashboard') renderDashboard();
+  else if(name === 'bestand') renderBestand();
+  else if(name === 'einkauf') renderEinkauf();
+  else if(name === 'aufgaben') renderAufgaben();
 }
 
 function fabAction(){
@@ -1646,11 +1702,15 @@ function entnehmenM(batchId, e){
     });
   }
   persist();
+  renderBestand();
+  renderEinkauf();
+  renderDashboard();
   toast(`🛒 ${grp ? ('Gruppe „' + grp.name + '“') : (batch.emoji + ' ' + batch.name)} auf Einkaufsliste`);
 }
 
 /* ── RENDER: EINKAUF ──────────────────────────────── */
 let _shopDragging = false;
+let _shopDragStart = 0;
 
 function sortedShopping(){
   // Manual order (sortOrder); items without order keep insertion order at the end. Bought items last.
@@ -1667,15 +1727,18 @@ function applyShopOrder(ids){
     if(s){ s.sortOrder = i; s.orderAt = now; }
   });
   persist();
+  renderEinkauf();
 }
 
 function attachShopDrag(container, onDone, scroller){
   container.querySelectorAll('.drag-h').forEach(h => {
     h.addEventListener('pointerdown', ev => {
+      ev.stopPropagation(); // prevent row click from toggling
       const row = h.closest('[data-sid]');
       if(!row) return;
       ev.preventDefault();
       _shopDragging = true;
+      _shopDragStart = Date.now();
       row.classList.add('dragging');
       try { h.setPointerCapture(ev.pointerId); } catch(e){}
       const move = e => {
@@ -1695,23 +1758,31 @@ function attachShopDrag(container, onDone, scroller){
         if(before){ if(row.nextSibling !== before) container.insertBefore(row, before); }
         else if(container.lastElementChild !== row) container.appendChild(row);
       };
+      let finished = false;
       const up = () => {
-        h.removeEventListener('pointermove', move);
-        h.removeEventListener('pointerup', up);
-        h.removeEventListener('pointercancel', up);
+        if(finished) return;
+        finished = true;
+        clearTimeout(safety);
+        window.removeEventListener('pointermove', move);
+        window.removeEventListener('pointerup', up);
+        window.removeEventListener('pointercancel', up);
+        window.removeEventListener('blur', up);
         row.classList.remove('dragging');
         _shopDragging = false;
         onDone([...container.querySelectorAll('[data-sid]')].map(r => r.dataset.sid));
       };
-      h.addEventListener('pointermove', move);
-      h.addEventListener('pointerup', up);
-      h.addEventListener('pointercancel', up);
+      // listen on window so a release anywhere always ends the drag
+      window.addEventListener('pointermove', move);
+      window.addEventListener('pointerup', up);
+      window.addEventListener('pointercancel', up);
+      window.addEventListener('blur', up);
+      const safety = setTimeout(up, 10000);
     });
   });
 }
 
 function renderEinkauf(){
-  if(_shopDragging) return; // don't rebuild while dragging
+  if(_shopDragging) return;
   const c = document.getElementById('shopping-list-m');
   const pending = shopping.filter(s=>!s.done && !s.inCart);
   const all     = sortedShopping();
@@ -1733,15 +1804,19 @@ function renderEinkauf(){
     const el = document.createElement('div');
     el.className = 'shop-item' + (it.done ? ' done' : it.inCart ? ' in-cart' : '');
     el.dataset.sid = it.id;
+    el.onclick = (e) => {
+      if(e.target.closest('.drag-h') || e.target.closest('.shop-del')) return;
+      toggleShopM(it.id);
+    };
     el.innerHTML = `
       <span class="drag-h" title="Ziehen zum Verschieben">⠿</span>
-      <div class="shop-chk ${checked?'done':''}" onclick="toggleShopM('${it.id}')">
+      <div class="shop-chk ${checked?'done':''}">
         ${checked?'✓':''}
       </div>
-      <span class="shop-em" onclick="toggleShopM('${it.id}')">${it.emoji}</span>
-      <span class="shop-name" onclick="toggleShopM('${it.id}')">${it.name}</span>
+      <span class="shop-em">${it.emoji}</span>
+      <span class="shop-name">${it.name}</span>
       <span class="shop-qty">×${it.qty}</span>
-      <button class="shop-del" onclick="removeShopM('${it.id}')">✕</button>
+      <button class="shop-del" onclick="event.stopPropagation(); removeShopM('${it.id}')" title="Löschen">✕</button>
     `;
     c.appendChild(el);
   });
@@ -1759,7 +1834,21 @@ function toggleShopM(id){
   }
   it.inCart = !it.inCart;
   it.cartAt = Date.now();
+
+  // Instant local DOM visual feedback for zero delay
+  const row = document.querySelector(`.shop-item[data-sid="${id}"]`);
+  if(row){
+    row.classList.toggle('in-cart', it.inCart);
+    const chk = row.querySelector('.shop-chk');
+    if(chk){
+      chk.classList.toggle('done', it.inCart);
+      chk.textContent = it.inCart ? '✓' : '';
+    }
+  }
+
   persist();
+  renderEinkauf();
+  renderDashboard();
 }
 
 function openShopCheckin(item){
@@ -1783,16 +1872,21 @@ function saveShopCheckin(){
   const qty = parseInt(document.getElementById('sci-qty').value)||1;
   const {mhd,kaufdatum,shelfLife} = getDateM('sci');
   inventory.push({ id:uid(), barcode:it.barcode||null, name:it.name, emoji:it.emoji, location:loc, qty, mhd, kaufdatum, shelfLife });
-  it.done = true;
+  it.done = true; it.updatedAt = Date.now();
   persist(); closeSheet('sh-shop-checkin');
+  renderEinkauf();
+  renderBestand();
+  renderDashboard();
   toast(`✅ ${it.emoji} ${it.name} eingelagert`);
 }
 
 function markShopDoneOnly(){
   const shopId = document.getElementById('sci-shop-id').value;
   const it = shopping.find(s=>s.id===shopId); if(!it) return;
-  it.done = true;
+  it.done = true; it.updatedAt = Date.now();
   persist(); closeSheet('sh-shop-checkin');
+  renderEinkauf();
+  renderDashboard();
   toast(`✓ ${it.name} als gekauft markiert`);
 }
 
@@ -1800,6 +1894,8 @@ function removeShopM(id){
   deletedIds[id] = Date.now();
   shopping = shopping.filter(s=>s.id!==id);
   persist();
+  renderEinkauf();
+  renderDashboard();
 }
 
 function handleAddShopSearch(val){
@@ -1835,6 +1931,8 @@ function saveAddShop(){
   persist(); closeSheet('sh-add-shop');
   document.getElementById('as-name').value='';
   document.getElementById('as-qty').value='1';
+  renderEinkauf();
+  renderDashboard();
   toast(`🛒 ${name} hinzugefügt`);
 }
 
@@ -2151,6 +2249,7 @@ function saveAdjustPtsM(){
   points[personId] = (points[personId] || 0) + delta;
   pointAdjustments.unshift({ id: uid(), personId, delta, reason, date: td() });
   persist(); closeSheet('sh-adjust-pts-m');
+  renderDashboard();
   toast(`✅ ${delta>=0?'+':''}${delta} Punkte gebucht`);
 }
 
@@ -2238,18 +2337,20 @@ function saveEditTaskM(){
     const rhythm = document.getElementById('et-m-rhythm').value;
     const rhythmDay = CUSTOM_DAY_RHYTHMS.includes(rhythm) ? parseInt(document.getElementById('et-m-weekday').value) : null;
     const t = id ? recurringTasks.find(x => x.id === id) : null;
-    if(t){ t.name = name; t.emoji = emoji; t.punkte = pts; t.rhythm = rhythm; t.rhythmDay = rhythmDay; t.naechste = date; }
+    if(t){ t.name = name; t.emoji = emoji; t.punkte = pts; t.rhythm = rhythm; t.rhythmDay = rhythmDay; t.naechste = date; t.updatedAt = Date.now(); }
     else recurringTasks.push({ id:uid(), name, emoji, rhythm, rhythmDay, punkte:pts, naechste:date, lastCompleted:null });
   } else if(type === 'once'){
     const t = id ? onceTasks.find(x => x.id === id) : null;
-    if(t){ t.name = name; t.emoji = emoji; t.punkte = pts; t.faellig = date; }
+    if(t){ t.name = name; t.emoji = emoji; t.punkte = pts; t.faellig = date; t.updatedAt = Date.now(); }
     else onceTasks.push({ id:uid(), name, emoji, faellig:date, punkte:pts, done:false, doneVon:null, doneAm:null });
   } else {
     const t = id ? quickTiles.find(x => x.id === id) : null;
-    if(t){ t.name = name; t.emoji = emoji; t.punkte = pts; }
+    if(t){ t.name = name; t.emoji = emoji; t.punkte = pts; t.updatedAt = Date.now(); }
     else quickTiles.push({ id:uid(), emoji, name, punkte:pts });
   }
   persist(); closeSheet('sh-edit-task-m');
+  renderAufgaben();
+  renderDashboard();
   toast(id ? `✅ „${name}“ aktualisiert` : `✅ „${name}“ erstellt`);
 }
 
@@ -2264,6 +2365,8 @@ function deleteTaskM(){
   else if(type === 'once') onceTasks = onceTasks.filter(t => t.id !== id);
   else quickTiles = quickTiles.filter(t => t.id !== id);
   persist(); closeSheet('sh-edit-task-m');
+  renderAufgaben();
+  renderDashboard();
   toast('🗑️ Gelöscht','warn');
 }
 
@@ -2427,7 +2530,10 @@ function doCompleteTaskM(){
     // Just postpone
     if(type==='recurring') task.naechste=postponeDate;
     else task.faellig=postponeDate;
+    task.updatedAt=Date.now();
     persist(); closeSheet('sh-complete-task');
+    renderAufgaben();
+    renderDashboard();
     toast('📅 Aufgabe verschoben');
     return;
   }
@@ -2450,12 +2556,15 @@ function doCompleteTaskM(){
   // Advance or remove
   if(type==='recurring'){
     task.lastCompleted=td();
+    task.updatedAt=Date.now();
     task.naechste=advDate(task.naechste && task.naechste >= td() ? task.naechste : td(), task.rhythm, task.rhythmDay);
   } else {
-    task.done=true; task.doneVon=[..._ctMPersons]; task.doneAm=td();
+    task.done=true; task.doneVon=[..._ctMPersons]; task.doneAm=td(); task.updatedAt=Date.now();
   }
 
   persist(); closeSheet('sh-complete-task');
+  renderAufgaben();
+  renderDashboard();
   const names=selectedArr.map(pid=>{ const p=persons.find(x=>x.id===pid); return p?p.name:pid; }).join(', ');
   toast(`✅ ${task.emoji} erledigt von ${names} (+${pts}Pkt)`);
 }
@@ -2466,6 +2575,8 @@ function fireKachelM(tile){
   if(existing){ toast(`📌 "${tile.name}" bereits in der Liste`,'warn'); return; }
   onceTasks.push({ id:uid(), name:tile.name, emoji:tile.emoji, faellig:td(), punkte:tile.punkte, done:false, doneVon:null, doneAm:null });
   persist();
+  renderAufgaben();
+  renderDashboard();
   toast(`📌 ${tile.emoji} ${tile.name} hinzugefügt`);
 }
 
@@ -2536,6 +2647,10 @@ function saveNewProdM(){
   inventory.push({id:uid(), barcode:code, name, emoji, location:loc, qty, mhd, kaufdatum, shelfLife, updatedAt:Date.now()});
   const removedShop = removeMatchingShoppingItemsM(code, name);
   persist(); closeSheet('sh-new-prod');
+  renderBestand();
+  renderDashboard();
+  renderEinkauf();
+  renderErfTilesM();
   toast(`✅ ${emoji} ${name} erfasst` + (removedShop.length ? ` & „${removedShop[0]}“ von Einkaufsliste entfernt` : ''));
 }
 
@@ -2549,6 +2664,9 @@ function saveExistProdM(){
   inventory.push({id:uid(), barcode:code, name:p.name, emoji:p.emoji, location:loc, qty, mhd, kaufdatum, shelfLife, updatedAt:Date.now()});
   const removedShop = removeMatchingShoppingItemsM(code, p.name);
   persist(); closeSheet('sh-exist-prod');
+  renderBestand();
+  renderDashboard();
+  renderEinkauf();
   toast(`✅ ${p.emoji} ${p.name} erfasst` + (removedShop.length ? ` & „${removedShop[0]}“ von Einkaufsliste entfernt` : ''));
 }
 
@@ -2664,23 +2782,29 @@ if(cloudSyncUrl){
 }
 
 // 1. Instant sync when switching back to app / unlocking phone
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && cloudSyncUrl && !_isLiveSyncing) {
+function onAppResume(){
+  if(document.visibilityState !== 'visible') return;
+  _shopDragging = false;          // never stay stuck in drag mode after a resume
+  resetStuckSyncFlags();          // release locks of requests frozen while in background
+  renderAll();                    // refresh UI (also date-based task colours)
+  if(!cloudSyncUrl) return;
+  if(_localModifiedTime > _lastSyncTime && _liveSyncTimer === null && !_isLiveSyncing){
+    queueLiveSync();              // upload changes that did not make it before backgrounding
+  } else {
     loadFromCloud(false).catch(()=>{});
   }
-});
-window.addEventListener('focus', () => {
-  if (cloudSyncUrl && !_isLiveSyncing) {
-    loadFromCloud(false).catch(()=>{});
-  }
-});
+}
+document.addEventListener('visibilitychange', onAppResume);
+window.addEventListener('focus', onAppResume);
+window.addEventListener('pageshow', onAppResume);
 
-// 2. Poll every 18 seconds (only when app is actively open on screen)
+// 2. Poll every 10 seconds (only when app is actively open on screen)
 setInterval(()=>{
-  if(document.visibilityState === 'visible' && cloudSyncUrl && !_isLiveSyncing){
+  if(document.visibilityState === 'visible' && cloudSyncUrl){
+    resetStuckSyncFlags();
     loadFromCloud(false).catch(()=>{});
   }
-}, 18000);
+}, 10000);
 
 // 3. Listen for localStorage changes (same-device, other tab)
 window.addEventListener('storage', e=>{

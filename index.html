@@ -1251,37 +1251,52 @@ function queueLiveSync(){
   }, 600); // 600ms debounce
 }
 
+// fetch with timeout – prevents hanging requests (e.g. app in background) from blocking sync forever
+function fetchT(url, opts = {}, ms = 15000){
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), ms);
+  return fetch(url, { ...opts, signal: ctrl.signal }).finally(() => clearTimeout(t));
+}
+let _liveSyncStartedAt = 0, _fetchStartedAt = 0, _saveAgain = false;
+// Watchdog: release sync locks that have been stuck for too long
+function resetStuckSyncFlags(){
+  const now = Date.now();
+  if(_isLiveSyncing && now - _liveSyncStartedAt > 30000) _isLiveSyncing = false;
+  if(_isFetchingCloud && now - _fetchStartedAt > 30000) _isFetchingCloud = false;
+}
+
 async function executeLiveSave(){
-  if(!cloudSyncUrl || _isLiveSyncing) return;
+  if(!cloudSyncUrl) return;
+  resetStuckSyncFlags();
+  if(_isLiveSyncing){ _saveAgain = true; return; }
   _isLiveSyncing = true;
+  _liveSyncStartedAt = Date.now();
   updateSyncStatusUI('syncing');
 
   const cleanUrl = cleanGoogleUrl(cloudSyncUrl);
+  const savedTime = _localModifiedTime;
   const payload = JSON.stringify(getAllDatabaseObject());
+  let ok = false;
 
   try {
     // Send with text/plain to avoid CORS preflight OPTIONS in Google Apps Script!
-    await fetch(cleanUrl, {
+    await fetchT(cleanUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       body: payload,
       redirect: 'follow'
     });
-    _lastSyncTime = _localModifiedTime;
-    sv('_lastSyncTime', _lastSyncTime);
-    updateSyncStatusUI('online');
+    ok = true;
   } catch(err){
     console.warn('Live save standard fetch failed, fallback with no-cors:', err);
     try {
-      await fetch(cleanUrl, {
+      await fetchT(cleanUrl, {
         method: 'POST',
         mode: 'no-cors',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
         body: payload
       });
-      _lastSyncTime = _localModifiedTime;
-      sv('_lastSyncTime', _lastSyncTime);
-      updateSyncStatusUI('online');
+      ok = true;
     } catch(err2){
       console.error('Live sync error:', err2);
       updateSyncStatusUI('error');
@@ -1289,11 +1304,20 @@ async function executeLiveSave(){
   } finally {
     _isLiveSyncing = false;
   }
+  if(ok){
+    _lastSyncTime = Math.max(_lastSyncTime, savedTime);
+    sv('_lastSyncTime', _lastSyncTime);
+    updateSyncStatusUI('online');
+    // Changes made while uploading → upload again
+    if(_saveAgain || _localModifiedTime > savedTime){ _saveAgain = false; queueLiveSync(); }
+  }
 }
 
-function persist(skipLiveSync = false){
-  _localModifiedTime = Date.now();
-  sv('_localModifiedTime', _localModifiedTime);
+function persist(skipLiveSync = false, keepTime = false){
+  if(!keepTime){
+    _localModifiedTime = Date.now();
+    sv('_localModifiedTime', _localModifiedTime);
+  }
 
   sv('persons',         persons);
   sv('productMap',      productMap);
@@ -1416,7 +1440,6 @@ function mergeDatabaseObject(data){
 
       const localItem = localShopMap.get(rs.id) || shopping.find(s => (rs.barcode && s.barcode === rs.barcode) || s.name.toLowerCase() === rs.name.toLowerCase());
       if(localItem){
-        if(rs.done) localItem.done = true;
         if((rs.updatedAt || 0) > (localItem.updatedAt || 0)){
           localItem.qty = rs.qty;
           localItem.done = rs.done;
@@ -1452,11 +1475,11 @@ function mergeDatabaseObject(data){
       const lt = localRecMap.get(rt.id);
       if(!lt){
         recurringTasks.push(rt);
-      } else {
-        if((rt.lastCompleted || '') > (lt.lastCompleted || '')){
-          lt.lastCompleted = rt.lastCompleted;
-          lt.naechste = rt.naechste;
-        }
+      } else if((rt.updatedAt || 0) > (lt.updatedAt || 0)){
+        Object.assign(lt, rt); // newer edit / completion from the other device
+      } else if((rt.lastCompleted || '') > (lt.lastCompleted || '')){
+        lt.lastCompleted = rt.lastCompleted;
+        lt.naechste = rt.naechste;
       }
     });
   }
@@ -1468,6 +1491,8 @@ function mergeDatabaseObject(data){
       const lt = localOnceMap.get(ot.id);
       if(!lt){
         onceTasks.push(ot);
+      } else if((ot.updatedAt || 0) > (lt.updatedAt || 0)){
+        Object.assign(lt, ot); // newer edit from the other device
       } else {
         if(ot.done){
           lt.done = true;
@@ -1504,7 +1529,15 @@ function mergeDatabaseObject(data){
   // 7. Quick Tiles: union by id
   if(Array.isArray(data.quickTiles)){
     const seenQ = new Set(quickTiles.map(t => t.id));
-    data.quickTiles.forEach(t => { if(!seenQ.has(t.id) && !deletedIds[t.id]) quickTiles.push(t); });
+    data.quickTiles.forEach(t => {
+      if(deletedIds[t.id]) return;
+      if(!seenQ.has(t.id)) quickTiles.push(t);
+      else {
+        const lt = quickTiles.find(x => x.id === t.id);
+        if(lt && (t.updatedAt || 0) > (lt.updatedAt || 0)) Object.assign(lt, t);
+      }
+    });
+    quickTiles = quickTiles.filter(t => !deletedIds[t.id]);
   }
   if(Array.isArray(data.erfassenTiles)){
     const seenE = new Set(erfassenTiles.map(t => t.id));
@@ -1556,10 +1589,12 @@ function mergeDatabaseObject(data){
 
   if(!localChangedSinceLastSync){
     _localModifiedTime = _lastSyncTime;
-    sv('_localModifiedTime', _localModifiedTime);
+  } else {
+    _localModifiedTime = _lastSyncTime + 1; // still has un-uploaded local changes
   }
+  sv('_localModifiedTime', _localModifiedTime);
 
-  persist(true); // Don't re-trigger live sync immediately
+  persist(true, true); // Don't re-trigger live sync, keep timestamps
   renderAll();
   updateSyncStatusUI('online');
 
@@ -2194,6 +2229,7 @@ function toggleShop(id){
   } else {
     // If unchecking
     item.done = false;
+    item.updatedAt = Date.now();
     persist();
     renderShopping();
   }
@@ -2258,6 +2294,7 @@ function confirmShopCheckin(){
 
   // Mark item as done
   item.done = true;
+  item.updatedAt = Date.now();
   persist();
   closeM('m-shop-checkin');
   toast(`✅ ${item.emoji} ${item.name} ins Lager (${location}) gebucht!`);
@@ -2280,6 +2317,7 @@ function clearDoneShop(){
 
 /* ── Shopping order & drag-and-drop (shared logic with mobile.html) ── */
 let _shopDragging = false;
+let _shopDragStart = 0;
 
 function sortedShopping(){
   // Manual order (sortOrder); items without order keep insertion order at the end. Bought items last.
@@ -2305,6 +2343,7 @@ function attachShopDrag(container, onDone, scroller){
       if(!row) return;
       ev.preventDefault();
       _shopDragging = true;
+      _shopDragStart = Date.now();
       row.classList.add('dragging');
       try { h.setPointerCapture(ev.pointerId); } catch(e){}
       const move = e => {
@@ -2323,23 +2362,32 @@ function attachShopDrag(container, onDone, scroller){
         if(before){ if(row.nextSibling !== before) container.insertBefore(row, before); }
         else if(container.lastElementChild !== row) container.appendChild(row);
       };
+      let finished = false;
       const up = () => {
-        h.removeEventListener('pointermove', move);
-        h.removeEventListener('pointerup', up);
-        h.removeEventListener('pointercancel', up);
+        if(finished) return;
+        finished = true;
+        clearTimeout(safety);
+        window.removeEventListener('pointermove', move);
+        window.removeEventListener('pointerup', up);
+        window.removeEventListener('pointercancel', up);
+        window.removeEventListener('blur', up);
         row.classList.remove('dragging');
         _shopDragging = false;
         onDone([...container.querySelectorAll('[data-sid]')].map(r => r.dataset.sid));
       };
-      h.addEventListener('pointermove', move);
-      h.addEventListener('pointerup', up);
-      h.addEventListener('pointercancel', up);
+      // listen on window so a release anywhere always ends the drag
+      window.addEventListener('pointermove', move);
+      window.addEventListener('pointerup', up);
+      window.addEventListener('pointercancel', up);
+      window.addEventListener('blur', up);
+      const safety = setTimeout(up, 15000);
     });
   });
 }
 
 function renderShopping(){
-  if(_shopDragging) return; // don't rebuild the list while the user is dragging
+  if(_shopDragging && Date.now() - _shopDragStart < 15000) return;
+  _shopDragging = false; // don't rebuild the list while the user is dragging
   const c = document.getElementById('shopping-list');
   if(!shopping.length){ c.innerHTML = '<div class="empty-st"><div class="empty-ic">🛒</div>Einkaufsliste leer</div>'; return; }
   const sorted = sortedShopping();
@@ -2601,6 +2649,7 @@ function saveTask(){
         t.rhythm = rhythm;
         t.rhythmDay = ['weekday','biweekly_day','first_weekday_month','last_weekday_month'].includes(rhythm) ? rhythmDay : null;
         t.naechste = start;
+        t.updatedAt = Date.now();
       }
     } else {
       const t = onceTasks.find(x => x.id === editId);
@@ -2608,6 +2657,7 @@ function saveTask(){
       if(t){
         t.name = name; t.emoji = _taskEmoji; t.punkte = pts;
         t.faellig = due;
+        t.updatedAt = Date.now();
       }
     }
     toast(`✅ Aufgabe „${name}" aktualisiert`);
@@ -2745,11 +2795,12 @@ function submitCompleteTask(){
     const t = recurringTasks.find(t => t.id === id); if(!t) return;
     taskPts = t.punkte; taskName = t.name; taskEmoji = t.emoji;
     t.lastCompleted = td();
+    t.updatedAt = Date.now();
     t.naechste = advDate(t.naechste && t.naechste >= td() ? t.naechste : td(), t.rhythm, t.rhythmDay);
   } else {
     const t = onceTasks.find(t => t.id === id); if(!t) return;
     taskPts = t.punkte; taskName = t.name; taskEmoji = t.emoji;
-    t.done = true; t.doneVon = chosenIds.join(', '); t.doneAm = td();
+    t.done = true; t.doneVon = chosenIds.join(', '); t.doneAm = td(); t.updatedAt = Date.now();
   }
 
   // Award points to all selected participants
@@ -2773,9 +2824,9 @@ function postponeTask(){
   if(!nd){ toast('Bitte Datum wählen','warn'); return; }
   const id = _ctId, type = _ctType;
   if(type === 'recurring'){
-    const t = recurringTasks.find(t => t.id === id); if(t) t.naechste = nd;
+    const t = recurringTasks.find(t => t.id === id); if(t){ t.naechste = nd; t.updatedAt = Date.now(); }
   } else {
-    const t = onceTasks.find(t => t.id === id); if(t) t.faellig = nd;
+    const t = onceTasks.find(t => t.id === id); if(t){ t.faellig = nd; t.updatedAt = Date.now(); }
   }
   persist(); closeM('m-complete');
   toast(`📅 Aufgabe verschoben auf ${fmtD(nd)}`,'warn');
@@ -2818,7 +2869,7 @@ function saveKachel(){
 
   if(editId){
     const t = quickTiles.find(x => x.id === editId);
-    if(t){ t.name = name; t.punkte = pts; t.emoji = _kachelEmoji; }
+    if(t){ t.name = name; t.punkte = pts; t.emoji = _kachelEmoji; t.updatedAt = Date.now(); }
     toast(`✅ Schnellaufgabe „${name}" aktualisiert`);
   } else {
     quickTiles.push({ id:uid(), emoji:_kachelEmoji, name, punkte:pts });
@@ -2835,6 +2886,7 @@ function fireKachel(tile){
 }
 function deleteKachel(id,e){
   e.stopPropagation();
+  deletedIds[id] = Date.now();
   quickTiles = quickTiles.filter(t => t.id !== id);
   persist(); renderKacheln();
 }
@@ -3856,7 +3908,7 @@ async function syncDownloadGoogleSheet(isManual = true){
 
   // 1. Attempt standard fetch
   try {
-    const res = await fetch(url + (url.includes('?') ? '&' : '?') + '_t=' + Date.now(), {
+    const res = await fetchT(url + (url.includes('?') ? '&' : '?') + '_t=' + Date.now(), {
       method: 'GET',
       redirect: 'follow',
       headers: { 'Accept': 'application/json, text/plain, */*' }
@@ -3941,23 +3993,27 @@ if(cloudSyncUrl){
 }
 
 // 1. Instant sync when switching back to tab / unlocking device
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && cloudSyncUrl && !_isLiveSyncing) {
+function onAppResume(){
+  if(document.visibilityState !== 'visible') return;
+  _shopDragging = false;
+  resetStuckSyncFlags();
+  if(!cloudSyncUrl) return;
+  if(_localModifiedTime > _lastSyncTime && _liveSyncTimer === null && !_isLiveSyncing){
+    queueLiveSync();
+  } else if(!_isLiveSyncing){
     syncDownloadGoogleSheet(false);
   }
-});
-window.addEventListener('focus', () => {
-  if (cloudSyncUrl && !_isLiveSyncing) {
-    syncDownloadGoogleSheet(false);
-  }
-});
+}
+document.addEventListener('visibilitychange', onAppResume);
+window.addEventListener('focus', onAppResume);
 
-// 2. Periodic background check every 18 seconds (only when tab is active/visible)
+// 2. Periodic background check every 10 seconds (only when tab is active/visible)
 setInterval(() => {
+  resetStuckSyncFlags();
   if (document.visibilityState === 'visible' && cloudSyncUrl && !_isLiveSyncing) {
     syncDownloadGoogleSheet(false);
   }
-}, 18000);
+}, 10000);
 
 // 3. LocalStorage cross-tab sync (if multiple tabs are open on the same device)
 window.addEventListener('storage', e => {
