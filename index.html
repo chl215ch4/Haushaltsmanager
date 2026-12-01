@@ -938,18 +938,23 @@
 
     <div class="form-grp">
       <label>Google Apps Script Web-App URL</label>
-      <input type="text" id="cs-url-input" placeholder="https://script.google.com/macros/s/…/exec" />
+      <input type="text" id="cs-url-input" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off" />
+    </div>
+
+    <div id="cs-diag-box" style="background:var(--bg);border:1px solid var(--brd);border-radius:var(--rs);padding:9px 11px;margin-bottom:12px;font-size:11px;line-height:1.55;color:var(--tx2)">
+      Lade Sync-Status…
     </div>
 
     <div style="display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap">
       <button class="btn btn-sm btn-primary" onclick="syncUploadGoogleSheetManually()">⬆️ Jetzt manuell hochladen</button>
       <button class="btn btn-sm btn-secondary" onclick="syncDownloadGoogleSheet(true)">⬇️ Jetzt aus Cloud laden</button>
+      <button class="btn btn-sm btn-ghost" onclick="forceReloadAppCache()" title="Leert den Offline-Cache und lädt die neueste Version von GitHub">🔄 Cache neu laden</button>
     </div>
 
-    <details style="background:var(--bg);border:1px solid var(--brd);border-radius:var(--rs);padding:10px;font-size:11px;color:var(--tx2)" open>
-      <summary style="cursor:pointer;font-weight:700;color:var(--tx);margin-bottom:6px">📖 Wichtig: Google Script Vorlage & Berechtigungen</summary>
+    <details style="background:var(--bg);border:1px solid var(--brd);border-radius:var(--rs);padding:10px;font-size:11px;color:var(--tx2)">
+      <summary style="cursor:pointer;font-weight:700;color:var(--tx);margin-bottom:6px">📖 Google Script Vorlage & Berechtigungen (auch für &gt;50.000 Zeichen)</summary>
       <p style="margin-bottom:6px;line-height:1.5">
-        Damit der Abruf ohne <em>"Failed to fetch"</em> funktioniert, muss die Web-App für <strong>„Jeder“</strong> freigegeben sein und sowohl JSON als auch JSONP unterstützen.
+        Damit der Abruf ohne <em>"Failed to fetch"</em> funktioniert, muss die Web-App für <strong>„Jeder“</strong> freigegeben sein. Das Skript teilt große Datenbanken automatisch auf mehrere Zellen (A1, A2, …) auf.
       </p>
       <ol style="padding-left:16px;line-height:1.6">
         <li>Öffne deine Google Tabelle → <strong>Erweiterungen → Apps Script</strong></li>
@@ -957,8 +962,12 @@
           <pre style="background:var(--surf2);padding:7px;border-radius:4px;margin:5px 0;overflow-x:auto;color:var(--acc2);font-size:10px;line-height:1.4">
 function doGet(e){
   var sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
-  var val = sheet.getRange(1, 1).getValue();
-  var cb = e && e.parameter ? e.parameter.callback : null;
+  var vals = sheet.getRange(1, 1, 20, 1).getValues();
+  var val = '';
+  for (var i = 0; i &lt; vals.length; i++) {
+    if (vals[i][0]) val += String(vals[i][0]);
+  }
+  var cb = e &amp;&amp; e.parameter ? e.parameter.callback : null;
   if (cb) {
     return ContentService.createTextOutput(cb + '(' + JSON.stringify(val || '{}') + ')')
       .setMimeType(ContentService.MimeType.JAVASCRIPT);
@@ -969,9 +978,15 @@ function doGet(e){
 
 function doPost(e){
   var sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
-  var data = e && e.postData ? e.postData.contents : '';
+  var data = e &amp;&amp; e.postData ? e.postData.contents : '';
   if (data) {
-    sheet.getRange(1, 1).setValue(data);
+    var chunkSize = 45000;
+    var rows = [];
+    for (var i = 0; i &lt; 20; i++) {
+      var part = data.slice(i * chunkSize, (i + 1) * chunkSize);
+      rows.push([part]);
+    }
+    sheet.getRange(1, 1, 20, 1).setValues(rows);
   }
   return ContentService.createTextOutput('{"status":"ok"}')
     .setMimeType(ContentService.MimeType.JSON);
@@ -1180,7 +1195,7 @@ function switchToTablet() {
 
 /* ══ HELPERS ════════════════════════════════════════════════════ */
 const ld  = (k,d)=>{ try{ return JSON.parse(localStorage.getItem(k))??d }catch{ return d } };
-const sv  = (k,v)=> localStorage.setItem(k,JSON.stringify(v));
+const sv  = (k,v)=>{ try{ localStorage.setItem(k,JSON.stringify(v)); }catch(e){ console.warn('localStorage write failed:', k, e); } };
 const uid = ()=> Date.now().toString(36)+Math.random().toString(36).slice(2);
 const td  = ()=> ymd(new Date());
 const mk  = ()=>{ const n=new Date(); return `${n.getFullYear()}-${String(n.getMonth()+1).padStart(2,'0')}` };
@@ -1831,11 +1846,122 @@ function loadDatabaseObject(data){
 }
 
 /* ══ TWO-WAY SYNC (PULL -> MERGE -> PUSH) ═══════════════════════ */
-async function syncCloud(isManual = false){
-  const url = cleanGoogleUrl(document.getElementById('cs-url-input')?.value || cloudSyncUrl);
+const APP_SYNC_VERSION = 'v6';
+const _syncDiag = {
+  lastAttemptAt: 0,
+  lastSuccessAt: 0,
+  lastPullMode: '—',
+  lastPushMode: '—',
+  lastPayloadChars: 0,
+  lastCloudChars: 0,
+  lastError: '',
+  lastAction: 'Noch kein Sync'
+};
+
+function renderSyncDiag(){
+  const box = document.getElementById('cs-diag-box');
+  if(!box) return;
+  const payloadLen = _syncDiag.lastPayloadChars || JSON.stringify(getAllDatabaseObject()).length;
+  const sizeColor = payloadLen > 48000 ? 'var(--red)' : payloadLen > 38000 ? 'var(--yel)' : 'var(--grn)';
+  const fmtT = ts => ts ? new Date(ts).toLocaleTimeString('de-DE') : '—';
+  const pending = hasUnsyncedChanges();
+  box.innerHTML = `
+    <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-bottom:4px">
+      <strong style="color:var(--tx)">🔍 Sync-Diagnose (Desktop ${APP_SYNC_VERSION})</strong>
+      <span style="color:${pending ? 'var(--yel)' : 'var(--grn)'};font-weight:700">${pending ? '⏳ Ungesyncte Änderungen' : '✅ Alles synchron'} (Rev ${_localRev}/${_syncedRev})</span>
+    </div>
+    <div>Letzter Sync: <strong style="color:var(--tx)">${fmtT(_syncDiag.lastSuccessAt)}</strong> · Aktion: ${_syncDiag.lastAction}</div>
+    <div>Pull: <code>${_syncDiag.lastPullMode}</code> (${_syncDiag.lastCloudChars.toLocaleString('de-DE')} Z.) · Push: <code>${_syncDiag.lastPushMode}</code></div>
+    <div>Datenbankgröße: <strong style="color:${sizeColor}">${payloadLen.toLocaleString('de-DE')} / 50.000 Zeichen</strong>${payloadLen > 48000 ? ' ⚠️ Limit erreicht! Bitte Apps Script aktualisieren.' : ''}</div>
+    <div>Lokal: ${shopping.length} Einkauf · ${recurringTasks.length + onceTasks.length} Aufgaben · ${inventory.length} Bestand · ${Object.keys(productMap).length} Produkte</div>
+    ${_syncDiag.lastError ? `<div style="margin-top:4px;color:var(--red);font-weight:600">❌ Letzter Fehler (${fmtT(_syncDiag.lastAttemptAt)}): ${_syncDiag.lastError}</div>` : ''}
+  `;
+}
+
+async function forceReloadAppCache(){
+  try {
+    if('caches' in window){
+      const keys = await caches.keys();
+      await Promise.all(keys.map(k => caches.delete(k)));
+    }
+    if('serviceWorker' in navigator){
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map(r => r.unregister()));
+    }
+  } catch(e){}
+  window.location.reload();
+}
+
+async function pullCloudOnce(url){
+  const now = Date.now();
+  let pullResult = { status: 'invalid', data: null, rawStr: '', mode: 'none', err: '' };
+
+  // 1. Direct fetch (8s timeout, no-store)
+  try {
+    const res = await fetchT(url + (url.includes('?') ? '&' : '?') + '_t=' + now, {
+      method: 'GET',
+      cache: 'no-store',
+      redirect: 'follow',
+      headers: { 'Accept': 'application/json, text/plain, */*' }
+    }, 8000);
+    if(res.ok){
+      const text = await res.text();
+      const parsed = parseCloudResponse(text);
+      if(parsed.status !== 'invalid'){
+        return { ...parsed, mode: 'CORS-GET', err: '' };
+      }
+      pullResult.err = text.trim().startsWith('<') ? 'HTML-Antwort statt JSON (Berechtigung „Jeder“ prüfen)' : 'Ungültiges JSON bei GET';
+    } else {
+      pullResult.err = 'HTTP ' + res.status;
+    }
+  } catch(fetchErr){
+    pullResult.err = fetchErr.name === 'AbortError' ? 'GET-Timeout (8s)' : ('GET: ' + (fetchErr.message || 'Netzwerkfehler'));
+  }
+
+  // 2. JSONP fallback (8s timeout)
+  try {
+    const rawJsonp = await fetchViaJsonp(url);
+    const parsed = parseCloudResponse(rawJsonp);
+    if(parsed.status !== 'invalid'){
+      return { ...parsed, mode: 'JSONP', err: '' };
+    }
+    pullResult.err += ' | JSONP ungültig';
+  } catch(jsonpErr){
+    pullResult.err += ' | ' + (jsonpErr.message || 'JSONP-Fehler');
+  }
+
+  return pullResult;
+}
+
+function buildCompactPushPayload(syncNonce){
+  let obj = { ...getAllDatabaseObject(), syncNonce };
+  delete obj.cloudSyncUrl; // avoid leaking/bloating URL inside cell data
+  let payload = JSON.stringify(obj);
+
+  // Protect against Google Sheets single-cell 50,000 char limit on older scripts
+  if(payload.length > 48000){
+    const curMonth = mk();
+    const prunedLog = completionLog.filter(l => (l.date || '').startsWith(curMonth)).concat(
+      completionLog.filter(l => !(l.date || '').startsWith(curMonth)).slice(0, 60)
+    );
+    const cutoff14 = Date.now() - 14 * 24 * 60 * 60 * 1000;
+    const prunedDel = {};
+    for(const [k, v] of Object.entries(deletedIds)){
+      if(v >= cutoff14) prunedDel[k] = v;
+    }
+    obj = { ...obj, completionLog: prunedLog, deletedIds: prunedDel };
+    payload = JSON.stringify(obj);
+  }
+  return payload;
+}
+
+async function syncCloud(isManual = false, forcePush = false){
+  const inputVal = isManual ? (document.getElementById('cs-url-input')?.value || '') : '';
+  const url = cleanGoogleUrl(inputVal || cloudSyncUrl);
   if(!url){
     if(isManual) toast('Bitte zuerst eine Web-App URL eingeben', 'warn');
     updateSyncStatusUI('offline');
+    renderSyncDiag();
     return false;
   }
   if(url.includes('docs.google.com/spreadsheets/')){
@@ -1845,12 +1971,16 @@ async function syncCloud(isManual = false){
 
   if(typeof navigator !== 'undefined' && navigator.onLine === false){
     updateSyncStatusUI('offline');
+    _syncDiag.lastAction = 'Offline';
+    renderSyncDiag();
     if(isManual) toast('📡 Offline – Synchronisierung startet sobald wieder Verbindung besteht', 'warn');
     return false;
   }
 
-  cloudSyncUrl = url;
-  sv('cloudSyncUrl', cloudSyncUrl);
+  if(url !== cloudSyncUrl){
+    cloudSyncUrl = url;
+    sv('cloudSyncUrl', cloudSyncUrl);
+  }
 
   resetStuckSyncFlags();
   if(_syncInProgress){
@@ -1860,57 +1990,41 @@ async function syncCloud(isManual = false){
 
   _syncInProgress = true;
   _liveSyncStartedAt = Date.now();
-  // Only pulse status dot if pushing or manually triggered (keeps 10s background poll quiet)
-  if(isManual || hasUnsyncedChanges()){
+  _syncDiag.lastAttemptAt = _liveSyncStartedAt;
+  if(isManual || forcePush || hasUnsyncedChanges()){
     updateSyncStatusUI('syncing');
   }
-  if(isManual) toast('⏳ Synchronisiere mit Google Sheets…');
+  if(isManual) toast(forcePush ? '⬆️ Lade Daten zu Google Sheets hoch…' : '⏳ Synchronisiere mit Google Sheets…');
 
   let success = false;
   let dataChanged = false;
   try {
-    const now = Date.now();
-    let pullResult = { status: 'invalid', data: null, rawStr: '' };
+    // 1. & 2. PULL (direct GET + JSONP fallback)
+    const pullResult = await pullCloudOnce(url);
+    _syncDiag.lastPullMode = pullResult.mode;
+    _syncDiag.lastCloudChars = pullResult.rawStr ? pullResult.rawStr.length : 0;
 
-    // 1. PULL: Direct fetch (8s timeout for Google Apps Script cold starts)
-    try {
-      const res = await fetchT(url + (url.includes('?') ? '&' : '?') + '_t=' + now, {
-        method: 'GET',
-        redirect: 'follow',
-        headers: { 'Accept': 'application/json, text/plain, */*' }
-      }, 8000);
-      if(res.ok){
-        const text = await res.text();
-        pullResult = parseCloudResponse(text);
-      }
-    } catch(fetchErr){
-      // Fall through to JSONP fallback
-    }
-
-    // 2. PULL FALLBACK: JSONP (8s timeout)
+    // SAFETY RULE: Never push if PULL failed!
     if(pullResult.status === 'invalid'){
-      try {
-        const rawJsonp = await fetchViaJsonp(url);
-        pullResult = parseCloudResponse(rawJsonp);
-      } catch(jsonpErr){
-        // Pull failed completely
-      }
-    }
-
-    // SAFETY RULE: Never push if PULL failed (network error / timeout / HTML error page)!
-    if(pullResult.status === 'invalid'){
+      _syncDiag.lastError = 'Pull fehlgeschlagen: ' + (pullResult.err || 'Unbekannter Fehler');
+      _syncDiag.lastAction = 'Pull-Fehler';
       updateSyncStatusUI('error');
-      if(isManual) toast('❌ Cloud nicht erreichbar – Upload zum Schutz vor Datenverlust abgebrochen', 'err');
+      renderSyncDiag();
+      if(isManual) toast('❌ Cloud nicht erreichbar – Upload abgebrochen (' + (pullResult.err || 'Fehler') + ')', 'err');
       return false;
     }
 
-    // Fast path: Cloud payload identical to last seen AND no local edits pending -> zero work, no flicker
+    // Fast path: Cloud payload identical to last seen AND no local edits pending AND no forced push
     const cloudSig = pullResult.status === 'ok' ? hashPayload(pullResult.rawStr) : 'EMPTY';
-    if(pullResult.status === 'ok' && !hasUnsyncedChanges() && cloudSig === _lastCloudSignature){
+    if(pullResult.status === 'ok' && !forcePush && !hasUnsyncedChanges() && cloudSig === _lastCloudSignature){
       _lastSyncTime = Date.now();
       sv('_lastSyncTime', _lastSyncTime);
       _lastSyncCompletedAt = _lastSyncTime;
+      _syncDiag.lastSuccessAt = _lastSyncTime;
+      _syncDiag.lastError = '';
+      _syncDiag.lastAction = 'Keine Änderungen';
       updateSyncStatusUI('online');
+      renderSyncDiag();
       if(isManual) toast('☁️ Bereits auf dem neuesten Stand!');
       return true;
     }
@@ -1921,75 +2035,111 @@ async function syncCloud(isManual = false){
       dataChanged = mergeRes.changed;
     }
 
-    // 4. PUSH: Only if local has unsynced changes OR cloud was genuinely empty
-    const needPush = hasUnsyncedChanges() || pullResult.status === 'empty';
+    // 4. PUSH: If local has unsynced changes OR forced manual upload OR cloud was genuinely empty
+    const needPush = forcePush || hasUnsyncedChanges() || pullResult.status === 'empty';
     if(needPush){
       updateSyncStatusUI('syncing');
       const revSnapshot = _localRev;
-      const payload = JSON.stringify(getAllDatabaseObject());
+      const syncNonce = uid();
+      const payload = buildCompactPushPayload(syncNonce);
+      _syncDiag.lastPayloadChars = payload.length;
+
       let pushOk = false;
-      let usedNoCors = false;
+      let pushMode = 'none';
+      let pushErr = '';
 
       try {
         const postRes = await fetchT(url, {
           method: 'POST',
+          cache: 'no-store',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
           body: payload,
           redirect: 'follow'
-        }, 10000);
+        }, 12000);
         if(postRes.ok){
           const postTxt = await postRes.text().catch(() => '');
           if(!postTxt.trim().startsWith('<')){
             pushOk = true;
+            pushMode = 'CORS-POST';
+          } else {
+            pushErr = payload.length > 49500
+              ? 'Google Sheets Zell-Limit (50.000 Zeichen) überschritten! Bitte Apps Script aktualisieren.'
+              : 'Apps Script lieferte HTML-Fehlerseite bei POST';
           }
+        } else {
+          pushErr = 'POST HTTP ' + postRes.status;
         }
       } catch(err){
+        pushErr = err.name === 'AbortError' ? 'POST-Timeout (12s)' : ('CORS-POST: ' + (err.message || 'Fehler'));
         if(typeof navigator === 'undefined' || navigator.onLine !== false){
           try {
             await fetchT(url, {
               method: 'POST',
               mode: 'no-cors',
+              cache: 'no-store',
               headers: { 'Content-Type': 'text/plain;charset=utf-8' },
               body: payload
-            }, 10000);
-            pushOk = true;
-            usedNoCors = true;
+            }, 12000);
+            // Verify via quick read-back whether Google Sheets actually persisted our syncNonce!
+            await new Promise(r => setTimeout(r, 600));
+            const verifyPull = await pullCloudOnce(url);
+            if(verifyPull.status === 'ok' && verifyPull.data && verifyPull.data.syncNonce === syncNonce){
+              pushOk = true;
+              pushMode = 'no-cors (verifiziert)';
+              pushErr = '';
+              _syncDiag.lastCloudChars = verifyPull.rawStr ? verifyPull.rawStr.length : payload.length;
+            } else {
+              pushMode = 'no-cors (NICHT gespeichert!)';
+              pushErr = payload.length > 49500
+                ? 'Upload nicht gespeichert – 50.000-Zeichen-Limit! Bitte Apps Script aktualisieren.'
+                : 'Upload über no-cors wurde von Google Sheets nicht übernommen (Berechtigung „Jeder“ / Skript prüfen)';
+            }
           } catch(err2){
-            console.warn('Push error:', err2);
+            pushErr += ' | no-cors: ' + (err2.message || 'Fehler');
           }
         }
       }
 
+      _syncDiag.lastPushMode = pushMode;
+
       if(pushOk){
-        // Only mark revSnapshot as synced – if user edited DURING push, _localRev > revSnapshot triggers another sync!
         _syncedRev = Math.max(_syncedRev, revSnapshot);
         sv('_syncedRev', _syncedRev);
         _lastSyncTime = Date.now();
         sv('_lastSyncTime', _lastSyncTime);
         _lastSyncCompletedAt = _lastSyncTime;
-        _lastCloudSignature = usedNoCors ? '' : hashPayload(payload);
+        _lastCloudSignature = hashPayload(payload);
+        _syncDiag.lastSuccessAt = _lastSyncTime;
+        _syncDiag.lastError = '';
+        _syncDiag.lastAction = 'Pull + Merge + Push';
         if(_localRev > revSnapshot){
           _syncAgainQueued = true;
         }
         success = true;
+      } else {
+        _syncDiag.lastError = pushErr || 'Push fehlgeschlagen';
+        _syncDiag.lastAction = 'Push-Fehler';
       }
     } else {
-      // Pull + merge was sufficient
       _lastSyncTime = Date.now();
       sv('_lastSyncTime', _lastSyncTime);
       _lastSyncCompletedAt = _lastSyncTime;
       _lastCloudSignature = cloudSig;
+      _syncDiag.lastSuccessAt = _lastSyncTime;
+      _syncDiag.lastError = '';
+      _syncDiag.lastAction = dataChanged ? 'Pull + Aktualisiert' : 'Pull (aktuell)';
       success = true;
     }
 
     if(success){
       updateSyncStatusUI('online');
       if(dataChanged) renderAll();
-      if(isManual) toast('☁️ Erfolgreich synchronisiert!');
+      if(isManual) toast(needPush ? '☁️ Erfolgreich hochgeladen & synchronisiert!' : '☁️ Erfolgreich aus Cloud geladen!');
     } else {
       updateSyncStatusUI('error');
-      if(isManual) toast('❌ Synchronisierung fehlgeschlagen', 'err');
+      if(isManual) toast('❌ ' + (_syncDiag.lastError || 'Synchronisierung fehlgeschlagen'), 'err');
     }
+    renderSyncDiag();
   } finally {
     _syncInProgress = false;
     if(_syncAgainQueued){
@@ -2016,9 +2166,9 @@ function queueLiveSync(){
 
 // Compatibility aliases
 function executeLiveSave(){ return syncCloud(false); }
-function syncDownloadGoogleSheet(isManual){ return syncCloud(isManual); }
-function syncUploadGoogleSheetManually(){ return syncCloud(true); }
-function loadFromCloud(isManual){ return syncCloud(isManual); }
+function syncDownloadGoogleSheet(isManual){ return syncCloud(isManual, false); }
+function syncUploadGoogleSheetManually(){ return syncCloud(true, true); }
+function loadFromCloud(isManual){ return syncCloud(isManual, false); }
 
 /* ══ MONTHLY RESET ══════════════════════════════════════════════ */
 function checkMonthlyReset(){
@@ -4276,6 +4426,7 @@ function confirmResetDatabase(){
 
 function openCloudSyncModal(){
   document.getElementById('cs-url-input').value = cloudSyncUrl || '';
+  renderSyncDiag();
   openM('m-cloud-sync');
 }
 
@@ -4409,10 +4560,18 @@ window.addEventListener('storage', e => {
   }
 });
 
-// 4. Register Service Worker for PWA / WebAPK support
+// 4. Register Service Worker for PWA / WebAPK support + auto-refresh on new SW version
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('./sw.js').catch(err => console.log('SW reg error:', err));
+    let _swRefreshing = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (_swRefreshing) return;
+      _swRefreshing = true;
+      window.location.reload();
+    });
+    navigator.serviceWorker.register('./sw.js').then(reg => {
+      reg.update().catch(() => {});
+    }).catch(err => console.log('SW reg error:', err));
   });
 }
 </script>
