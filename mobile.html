@@ -1637,7 +1637,8 @@ function loadDbObj(data){
 }
 
 /* ══ TWO-WAY SYNC (PULL -> MERGE -> PUSH) ═══════════════════════ */
-const APP_SYNC_VERSION = 'v6';
+const APP_SYNC_VERSION = 'v7';
+let _cloudMultiCell = ld('_cloudMultiCell', false);
 const _syncDiag = {
   lastAttemptAt: 0,
   lastSuccessAt: 0,
@@ -1645,6 +1646,7 @@ const _syncDiag = {
   lastPushMode: '—',
   lastPayloadChars: 0,
   lastCloudChars: 0,
+  lastChunks: 0,
   lastError: '',
   lastAction: 'Noch kein Sync'
 };
@@ -1652,10 +1654,15 @@ const _syncDiag = {
 function renderSyncDiag(){
   const box = document.getElementById('cs-diag-box-m');
   if(!box) return;
-  const payloadLen = _syncDiag.lastPayloadChars || JSON.stringify(getAllDbObj()).length;
-  const sizeColor = payloadLen > 48000 ? 'var(--red)' : payloadLen > 38000 ? 'var(--yel)' : 'var(--grn)';
+  const fullLen = buildPushPayload('', false).length;
+  const limit = _cloudMultiCell ? 900000 : 50000;
+  const isOverSingle = !_cloudMultiCell && fullLen > 48000;
+  const sizeColor = fullLen > limit ? 'var(--red)' : isOverSingle ? 'var(--yel)' : 'var(--grn)';
   const fmtT = ts => ts ? new Date(ts).toLocaleTimeString('de-DE') : '—';
   const pending = hasUnsyncedChanges();
+  const modeBadge = _cloudMultiCell
+    ? `<span style="color:var(--grn)">Multi-Zellen aktiv${_syncDiag.lastChunks ? ' (' + _syncDiag.lastChunks + ' Zellen)' : ''}</span>`
+    : `<span style="color:var(--yel)">1-Zellen-Modus (50k Limit)</span>`;
   box.innerHTML = `
     <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-bottom:4px">
       <strong style="color:var(--tx)">🔍 Sync-Diagnose (Mobil ${APP_SYNC_VERSION})</strong>
@@ -1663,7 +1670,8 @@ function renderSyncDiag(){
     </div>
     <div>Letzter Sync: <strong style="color:var(--tx)">${fmtT(_syncDiag.lastSuccessAt)}</strong> · ${_syncDiag.lastAction}</div>
     <div>Pull: <code>${_syncDiag.lastPullMode}</code> (${_syncDiag.lastCloudChars.toLocaleString('de-DE')} Z.) · Push: <code>${_syncDiag.lastPushMode}</code></div>
-    <div>Größe: <strong style="color:${sizeColor}">${payloadLen.toLocaleString('de-DE')} / 50.000 Z.</strong>${payloadLen > 48000 ? ' ⚠️ Limit erreicht!' : ''}</div>
+    <div>Skript-Modus: ${modeBadge}</div>
+    <div>Größe: <strong style="color:${sizeColor}">${fullLen.toLocaleString('de-DE')} / ${limit.toLocaleString('de-DE')} Z.</strong>${isOverSingle ? ' ⚠️ Über 50k! Bitte Apps Script aktualisieren.' : ''}</div>
     <div>Lokal: ${shopping.length} Einkauf · ${recurringTasks.length + onceTasks.length} Aufgaben · ${inventory.length} Bestand</div>
     ${_syncDiag.lastError ? `<div style="margin-top:4px;color:var(--red);font-weight:600">❌ Fehler (${fmtT(_syncDiag.lastAttemptAt)}): ${_syncDiag.lastError}</div>` : ''}
   `;
@@ -1724,25 +1732,104 @@ async function pullCloudOnce(url){
   return pullResult;
 }
 
-function buildCompactPushPayload(syncNonce){
-  let obj = { ...getAllDbObj(), syncNonce };
+function buildPushPayload(syncNonce, compact = false){
+  let obj = { ...getAllDbObj() };
+  if(syncNonce) obj.syncNonce = syncNonce;
   delete obj.cloudSyncUrl;
   let payload = JSON.stringify(obj);
 
-  if(payload.length > 48000){
+  if(compact && payload.length > 47500){
     const curMonth = mk();
-    const prunedLog = completionLog.filter(l => (l.date || '').startsWith(curMonth)).concat(
-      completionLog.filter(l => !(l.date || '').startsWith(curMonth)).slice(0, 60)
-    );
-    const cutoff14 = Date.now() - 14 * 24 * 60 * 60 * 1000;
+    const prunedLog = completionLog.filter(l => (l.date || '').startsWith(curMonth)).slice(0, 80);
+    const cutoff7 = Date.now() - 7 * 24 * 60 * 60 * 1000;
     const prunedDel = {};
     for(const [k, v] of Object.entries(deletedIds)){
-      if(v >= cutoff14) prunedDel[k] = v;
+      if(v >= cutoff7) prunedDel[k] = v;
     }
     obj = { ...obj, completionLog: prunedLog, deletedIds: prunedDel };
     payload = JSON.stringify(obj);
   }
   return payload;
+}
+
+async function postPayloadOnce(url, payload, syncNonce){
+  let pushOk = false;
+  let pushMode = 'none';
+  let pushErr = '';
+  let hitCellLimit = false;
+
+  try {
+    const postRes = await fetchT(url, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: payload,
+      redirect: 'follow'
+    }, 12000);
+    if(postRes.ok){
+      const postTxt = (await postRes.text().catch(() => '')).trim();
+      if(!postTxt.startsWith('<')){
+        pushOk = true;
+        pushMode = 'CORS-POST';
+        try {
+          const j = JSON.parse(postTxt);
+          if(j && j.multiCell){
+            _cloudMultiCell = true;
+            sv('_cloudMultiCell', true);
+            _syncDiag.lastChunks = j.chunks || 1;
+            pushMode = `CORS-POST (${j.chunks || 1} Zelle${(j.chunks || 1) > 1 ? 'n' : ''})`;
+          } else if(payload.length > 50000){
+            _cloudMultiCell = true;
+            sv('_cloudMultiCell', true);
+          } else {
+            _cloudMultiCell = false;
+            sv('_cloudMultiCell', false);
+          }
+        } catch(e){}
+      } else {
+        hitCellLimit = payload.length > 48000;
+        pushErr = hitCellLimit
+          ? 'Google Sheets 50.000-Zeichen-Limit! Im Apps Script läuft noch das alte 1-Zellen-Skript.'
+          : 'Apps Script lieferte HTML-Fehlerseite bei POST';
+      }
+    } else {
+      pushErr = 'POST HTTP ' + postRes.status;
+    }
+  } catch(err){
+    pushErr = err.name === 'AbortError' ? 'POST-Timeout (12s)' : ('CORS-POST: ' + (err.message || 'Fehler'));
+    if(typeof navigator === 'undefined' || navigator.onLine !== false){
+      try {
+        await fetchT(url, {
+          method: 'POST',
+          mode: 'no-cors',
+          cache: 'no-store',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: payload
+        }, 12000);
+        await new Promise(r => setTimeout(r, 600));
+        const verifyPull = await pullCloudOnce(url);
+        if(verifyPull.status === 'ok' && verifyPull.data && verifyPull.data.syncNonce === syncNonce){
+          pushOk = true;
+          pushMode = 'no-cors (verifiziert)';
+          pushErr = '';
+          _syncDiag.lastCloudChars = verifyPull.rawStr ? verifyPull.rawStr.length : payload.length;
+          if(_syncDiag.lastCloudChars > 50000){
+            _cloudMultiCell = true;
+            sv('_cloudMultiCell', true);
+          }
+        } else {
+          hitCellLimit = payload.length > 48000;
+          pushMode = 'no-cors (NICHT gespeichert!)';
+          pushErr = hitCellLimit
+            ? 'Upload nicht gespeichert – 50.000-Zeichen-Limit! Im Apps Script läuft noch das alte 1-Zellen-Skript.'
+            : 'Upload über no-cors wurde von Google Sheets nicht übernommen (Berechtigung „Jeder“ / Skript prüfen)';
+        }
+      } catch(err2){
+        pushErr += ' | no-cors: ' + (err2.message || 'Fehler');
+      }
+    }
+  }
+  return { pushOk, pushMode, pushErr, hitCellLimit };
 }
 
 async function syncCloud(isManual = false, forcePush = false){
@@ -1769,6 +1856,8 @@ async function syncCloud(isManual = false, forcePush = false){
 
   if(url !== cloudSyncUrl){
     cloudSyncUrl = url;
+    _cloudMultiCell = false;
+    sv('_cloudMultiCell', false);
     sv('cloudSyncUrl', cloudSyncUrl);
   }
 
@@ -1793,6 +1882,10 @@ async function syncCloud(isManual = false, forcePush = false){
     const pullResult = await pullCloudOnce(url);
     _syncDiag.lastPullMode = pullResult.mode;
     _syncDiag.lastCloudChars = pullResult.rawStr ? pullResult.rawStr.length : 0;
+    if(_syncDiag.lastCloudChars > 50000){
+      _cloudMultiCell = true;
+      sv('_cloudMultiCell', true);
+    }
 
     // SAFETY RULE: Never push if PULL failed!
     if(pullResult.status === 'invalid'){
@@ -1830,68 +1923,28 @@ async function syncCloud(isManual = false, forcePush = false){
     if(needPush){
       setSyncUI('syncing');
       const revSnapshot = _localRev;
-      const syncNonce = uid();
-      const payload = buildCompactPushPayload(syncNonce);
+      let syncNonce = uid();
+      let payload = buildPushPayload(syncNonce, false);
       _syncDiag.lastPayloadChars = payload.length;
 
-      let pushOk = false;
-      let pushMode = 'none';
-      let pushErr = '';
+      let res = await postPayloadOnce(url, payload, syncNonce);
 
-      try {
-        const postRes = await fetchT(url, {
-          method: 'POST',
-          cache: 'no-store',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: payload,
-          redirect: 'follow'
-        }, 12000);
-        if(postRes.ok){
-          const postTxt = await postRes.text().catch(() => '');
-          if(!postTxt.trim().startsWith('<')){
-            pushOk = true;
-            pushMode = 'CORS-POST';
-          } else {
-            pushErr = payload.length > 49500
-              ? 'Google Sheets Zell-Limit (50.000 Zeichen) überschritten! Bitte Apps Script aktualisieren.'
-              : 'Apps Script lieferte HTML-Fehlerseite bei POST';
-          }
-        } else {
-          pushErr = 'POST HTTP ' + postRes.status;
-        }
-      } catch(err){
-        pushErr = err.name === 'AbortError' ? 'POST-Timeout (12s)' : ('CORS-POST: ' + (err.message || 'Fehler'));
-        if(typeof navigator === 'undefined' || navigator.onLine !== false){
-          try {
-            await fetchT(url, {
-              method: 'POST',
-              mode: 'no-cors',
-              cache: 'no-store',
-              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-              body: payload
-            }, 12000);
-            await new Promise(r => setTimeout(r, 600));
-            const verifyPull = await pullCloudOnce(url);
-            if(verifyPull.status === 'ok' && verifyPull.data && verifyPull.data.syncNonce === syncNonce){
-              pushOk = true;
-              pushMode = 'no-cors (verifiziert)';
-              pushErr = '';
-              _syncDiag.lastCloudChars = verifyPull.rawStr ? verifyPull.rawStr.length : payload.length;
-            } else {
-              pushMode = 'no-cors (NICHT gespeichert!)';
-              pushErr = payload.length > 49500
-                ? 'Upload nicht gespeichert – 50.000-Zeichen-Limit! Bitte Apps Script aktualisieren.'
-                : 'Upload über no-cors wurde von Google Sheets nicht übernommen (Berechtigung „Jeder“ / Skript prüfen)';
-            }
-          } catch(err2){
-            pushErr += ' | no-cors: ' + (err2.message || 'Fehler');
+      if(!res.pushOk && res.hitCellLimit){
+        const compactNonce = uid();
+        const compactPayload = buildPushPayload(compactNonce, true);
+        if(compactPayload.length < payload.length){
+          const retry = await postPayloadOnce(url, compactPayload, compactNonce);
+          if(retry.pushOk){
+            res = { ...retry, pushMode: retry.pushMode + ' (kompakt <50k)' };
+            payload = compactPayload;
+            _syncDiag.lastPayloadChars = payload.length;
           }
         }
       }
 
-      _syncDiag.lastPushMode = pushMode;
+      _syncDiag.lastPushMode = res.pushMode;
 
-      if(pushOk){
+      if(res.pushOk){
         _syncedRev = Math.max(_syncedRev, revSnapshot);
         sv('_syncedRev', _syncedRev);
         _lastSyncTime = Date.now();
@@ -1906,7 +1959,7 @@ async function syncCloud(isManual = false, forcePush = false){
         }
         success = true;
       } else {
-        _syncDiag.lastError = pushErr || 'Push fehlgeschlagen';
+        _syncDiag.lastError = res.pushErr || 'Push fehlgeschlagen';
         _syncDiag.lastAction = 'Push-Fehler';
       }
     } else {
@@ -3257,11 +3310,13 @@ function openSyncSheet(){
 function saveSyncUrl(){
   cloudSyncUrl = cleanUrl(document.getElementById('sync-url-input').value);
   _lastCloudSignature = '';
+  _cloudMultiCell = false;
+  sv('_cloudMultiCell', false);
   sv('cloudSyncUrl', cloudSyncUrl);
   closeSheet('sh-sync');
   if(cloudSyncUrl){
     setSyncUI('syncing');
-    syncCloud(false);
+    syncCloud(true, false);
   } else {
     setSyncUI('offline');
   }
