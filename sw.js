@@ -1,4 +1,4 @@
-const CACHE_NAME = 'haushalt-cache-v1';
+const CACHE_NAME = 'haushalt-cache-v5';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
@@ -31,8 +31,12 @@ self.addEventListener('activate', event => {
 
 // Fetch: Network-first for dynamic / live-sync, cache-fallback for offline
 self.addEventListener('fetch', event => {
-  const url = new URL(event.request.url);
+  // Never intercept non-GET requests (e.g. Google Sheets POST uploads)
+  if (event.request.method !== 'GET') {
+    return;
+  }
 
+  const url = new URL(event.request.url);
   // Always bypass cache for Google Sheets sync or external APIs
   if (url.hostname.includes('google') || url.hostname.includes('script.google.com')) {
     event.respondWith(fetch(event.request));

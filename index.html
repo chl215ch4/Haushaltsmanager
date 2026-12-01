@@ -1139,7 +1139,14 @@ async function switchToMobile() {
   if(_liveSyncTimer !== null){
     clearTimeout(_liveSyncTimer);
     _liveSyncTimer = null;
-    try { await syncCloud(false); } catch(e){}
+  }
+  if(cloudSyncUrl && (hasUnsyncedChanges() || _syncInProgress)){
+    try {
+      await Promise.race([
+        _syncInProgress ? waitForCurrentSync(3500) : syncCloud(false),
+        new Promise(r => setTimeout(r, 4000))
+      ]);
+    } catch(e){}
   }
   window.location.href = 'mobile.html';
 }
@@ -1183,15 +1190,6 @@ const fmtMK= k=>{ const [y,m]=k.split('-'); return `${MDE[+m-1]} ${y}` };
 const addDays=(dateStr,n)=>{ const d=new Date(dateStr+'T00:00:00'); d.setDate(d.getDate()+n); return ymd(d) };
 const daysUntil=mhd=>{ if(!mhd) return null; const t=new Date(); t.setHours(0,0,0,0); return Math.round((new Date(mhd+'T00:00:00')-t)/86400000) };
 
-/* ══ CLEAN URL HELPER ═══════════════════════════════════════════ */
-function cleanGoogleUrl(url){
-  url = (url || '').trim();
-  if(url.includes('/edit')){
-    url = url.replace(/\/edit.*$/, '/exec');
-  }
-  return url;
-}
-
 /* ══ CORE DATA STRUCTURES ═══════════════════════════════════════ */
 let persons = ld('persons', [
   { id: 'chris', name: 'Chris', emoji: '👨' },
@@ -1199,35 +1197,72 @@ let persons = ld('persons', [
   { id: 'emma',  name: 'Emma',  emoji: '🧒' }
 ]);
 
-let productMap     = ld('productMap',    {}); // barcode -> { barcode, name, emoji, location, defaultShelfLife }
-let inventory      = ld('inventory',     []); // [ { id, barcode, name, emoji, location, qty, mhd, kaufdatum, shelfLife } ]
-let shopping       = ld('shopping',      []); // [ { id, barcode, name, emoji, qty, done } ]
+let productMap     = ld('productMap',    {}); // barcode -> { barcode, name, emoji, location, defaultShelfLife, updatedAt }
+let inventory      = ld('inventory',     []); // [ { id, barcode, name, emoji, location, qty, mhd, kaufdatum, shelfLife, updatedAt } ]
+let shopping       = ld('shopping',      []); // [ { id, barcode, name, emoji, qty, done, inCart, cartAt, sortOrder, orderAt, updatedAt } ]
 let recurringTasks = ld('recurringTasks', []);
 let onceTasks      = ld('onceTasks',     []);
 let completionLog  = ld('completionLog', []); // [ { id, taskId, taskName, taskEmoji, type, persons:[], pts, date } ]
 let pointAdjustments=ld('pointAdjustments',[]); // [ { id, personId, delta, reason, date } ]
 let quickTiles     = ld('quickTiles',    []);
-let erfassenTiles  = ld('erfassenTiles', []); // [ { id, emoji, label, barcode } ]
+let erfassenTiles  = ld('erfassenTiles', []); // [ { id, emoji, label, barcode, updatedAt } ]
 let deletedIds     = ld('deletedIds',    {}); // { [id]: timestamp } – tombstones to prevent resurrecting deleted items
 let points         = ld('points',        { monat:mk(), chris:0, tiffy:0, emma:0 });
 let monthHistory   = ld('monthHistory',  []);
-let productGroups  = ld('productGroups', []); // [ { id, name, emoji, barcodes: [] } ]
+let productGroups  = ld('productGroups', []); // [ { id, name, emoji, barcodes: [], updatedAt } ]
 let adminPin       = ld('adminPin',       '0000');
+let adminPinUpdatedAt = ld('adminPinUpdatedAt', 0);
 let calEmbedUrl    = ld('calEmbedUrl',   '');
+let calEmbedUrlUpdatedAt = ld('calEmbedUrlUpdatedAt', 0);
 let cloudSyncUrl   = ld('cloudSyncUrl',  '');
 
 /* ══ LIVE-SAVE & TWO-WAY CONFLICT-FREE SYNC ENGINE ══════════════ */
-let _liveSyncTimer     = null;
-let _syncInProgress    = false;
-let _syncAgainQueued   = false;
-let _liveSyncStartedAt = 0;
-let _localModifiedTime = ld('_localModifiedTime', Date.now());
-let _lastSyncTime      = ld('_lastSyncTime', 0);
+let _liveSyncTimer       = null;
+let _syncInProgress      = false;
+let _syncAgainQueued     = false;
+let _liveSyncStartedAt   = 0;
+let _lastSyncCompletedAt = 0;
+let _lastCloudSignature  = '';
+let _localModifiedTime   = ld('_localModifiedTime', Date.now());
+let _lastSyncTime        = ld('_lastSyncTime', 0);
+let _localRev            = ld('_localRev', 0);
+let _syncedRev           = ld('_syncedRev', 0);
+// One-time migration for devices upgrading from timestamp-only tracking
+if(_localRev === 0 && _syncedRev === 0 && _localModifiedTime > _lastSyncTime){
+  _localRev = 1;
+  sv('_localRev', _localRev);
+}
+
+function hasUnsyncedChanges(){
+  return _localRev > _syncedRev;
+}
+
+function hashPayload(str){
+  if(!str) return '';
+  let h = 2166136261;
+  for(let i = 0; i < str.length; i++){
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return str.length + ':' + (h >>> 0).toString(36);
+}
+
+function waitForCurrentSync(timeoutMs = 3500){
+  return new Promise(resolve => {
+    const start = Date.now();
+    const iv = setInterval(() => {
+      if(!_syncInProgress || Date.now() - start >= timeoutMs){
+        clearInterval(iv);
+        resolve();
+      }
+    }, 80);
+  });
+}
 
 function cleanGoogleUrl(u){
   if(!u) return '';
   u = u.trim();
-  const m = u.match(/src="([^"]+)"/);
+  const m = u.match(/src=["']([^"']+)["']/);
   if(m) u = m[1];
   if(u.includes('/edit')){
     u = u.replace(/\/edit.*$/, '/exec');
@@ -1241,8 +1276,10 @@ function updateSyncStatusUI(status){
   const dotEl = document.getElementById('sync-dot-icon');
   if(!dotEl) return;
   dotEl.className = 'sync-dot';
-  if(!cloudSyncUrl){
-    if(btnEl) btnEl.title = 'Google Sheets Sync: Offline (Klicken zum Einrichten)';
+  if(!cloudSyncUrl || status === 'offline'){
+    if(btnEl) btnEl.title = !cloudSyncUrl
+      ? 'Google Sheets Sync: Offline (Klicken zum Einrichten)'
+      : 'Google Sheets: Keine Internetverbindung (Offline)';
     dotEl.className = 'sync-dot';
   } else if(status === 'syncing'){
     if(btnEl) btnEl.title = 'Google Sheets: Synchronisiere…';
@@ -1258,7 +1295,7 @@ function updateSyncStatusUI(status){
 const setSyncUI = updateSyncStatusUI;
 
 // fetch with timeout – prevents hanging requests from blocking sync
-function fetchT(url, opts = {}, ms = 5000){
+function fetchT(url, opts = {}, ms = 8000){
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), ms);
   return fetch(url, { ...opts, signal: ctrl.signal }).finally(() => clearTimeout(t));
@@ -1272,25 +1309,48 @@ function resetStuckSyncFlags(){
   }
 }
 
-// Robust JSON unwrap for plain objects, stringified JSON, and JSONP
-function parseCloudPayload(raw){
-  if(!raw) return null;
+// Distinguish valid cloud DB, intentionally empty cloud ('{}' / ''), and invalid/HTML error responses
+function parseCloudResponse(raw){
+  if(raw === null || raw === undefined) return { status: 'invalid', data: null, rawStr: '' };
+  let rawStr = typeof raw === 'string' ? raw : '';
   let data = raw;
   if(typeof data === 'string'){
-    data = data.replace(/^[\w_$]+\s*\(/, '').replace(/\)\s*;?\s*$/, '').trim();
-    try { data = JSON.parse(data); } catch(e){ return null; }
+    const trimmed = data.replace(/^[\w_$]+\s*\(/, '').replace(/\)\s*;?\s*$/, '').trim();
+    if(trimmed === '' || trimmed === '{}' || trimmed === '""' || trimmed === "''"){
+      return { status: 'empty', data: null, rawStr: trimmed };
+    }
+    if(trimmed.startsWith('<')){
+      // HTML error/login page from Google -> never treat as empty!
+      return { status: 'invalid', data: null, rawStr: '' };
+    }
+    try { data = JSON.parse(trimmed); } catch(e){ return { status: 'invalid', data: null, rawStr: '' }; }
+    rawStr = trimmed;
   }
   while(typeof data === 'string'){
+    const t = data.trim();
+    if(t === '' || t === '{}'){
+      return { status: 'empty', data: null, rawStr: t };
+    }
     try {
-      const next = JSON.parse(data);
-      if(next && typeof next === 'object') data = next;
+      const next = JSON.parse(t);
+      if(next && typeof next === 'object'){ data = next; rawStr = t; }
       else break;
     } catch(e){ break; }
   }
-  if(data && typeof data === 'object' && (data.inventory || data.productMap || data.persons || data.shopping || data.recurringTasks)){
-    return data;
+  if(data && typeof data === 'object'){
+    if(Object.keys(data).length === 0){
+      return { status: 'empty', data: null, rawStr: '{}' };
+    }
+    if(data.inventory || data.productMap || data.persons || data.shopping || data.recurringTasks){
+      return { status: 'ok', data, rawStr: rawStr || JSON.stringify(data) };
+    }
   }
-  return null;
+  return { status: 'invalid', data: null, rawStr: '' };
+}
+
+function parseCloudPayload(raw){
+  const res = parseCloudResponse(raw);
+  return res.status === 'ok' ? res.data : null;
 }
 
 // JSONP fallback for CORS-restricted browser environments
@@ -1302,7 +1362,7 @@ function fetchViaJsonp(url){
     const timer = setTimeout(() => {
       cleanup();
       reject(new Error('JSONP Timeout'));
-    }, 5000);
+    }, 8000);
 
     function cleanup(){
       clearTimeout(timer);
@@ -1327,52 +1387,66 @@ function fetchViaJsonp(url){
 
 function persist(skipLiveSync = false, keepTime = false){
   if(!keepTime){
-    _localModifiedTime = Date.now();
+    _localRev += 1;
+    sv('_localRev', _localRev);
+    _localModifiedTime = Math.max(Date.now(), _localModifiedTime + 1);
     sv('_localModifiedTime', _localModifiedTime);
   }
 
-  sv('persons',         persons);
-  sv('productMap',      productMap);
-  sv('inventory',       inventory);
-  sv('shopping',        shopping);
-  sv('recurringTasks',  recurringTasks);
-  sv('onceTasks',       onceTasks);
-  sv('completionLog',   completionLog);
-  sv('pointAdjustments',pointAdjustments);
-  sv('quickTiles',      quickTiles);
-  sv('erfassenTiles',   erfassenTiles);
-  sv('deletedIds',      deletedIds);
-  sv('points',          points);
-  sv('monthHistory',    monthHistory);
-  sv('productGroups',   productGroups);
-  sv('adminPin',        adminPin);
-  sv('calEmbedUrl',     calEmbedUrl);
-  sv('cloudSyncUrl',    cloudSyncUrl);
+  sv('persons',              persons);
+  sv('productMap',           productMap);
+  sv('inventory',            inventory);
+  sv('shopping',             shopping);
+  sv('recurringTasks',       recurringTasks);
+  sv('onceTasks',            onceTasks);
+  sv('completionLog',        completionLog);
+  sv('pointAdjustments',     pointAdjustments);
+  sv('quickTiles',           quickTiles);
+  sv('erfassenTiles',        erfassenTiles);
+  sv('deletedIds',           deletedIds);
+  sv('points',               points);
+  sv('monthHistory',         monthHistory);
+  sv('productGroups',        productGroups);
+  sv('adminPin',             adminPin);
+  sv('adminPinUpdatedAt',    adminPinUpdatedAt);
+  sv('calEmbedUrl',          calEmbedUrl);
+  sv('calEmbedUrlUpdatedAt', calEmbedUrlUpdatedAt);
+  sv('cloudSyncUrl',         cloudSyncUrl);
 
   if(!skipLiveSync && cloudSyncUrl){
     queueLiveSync();
   }
 }
 
+function getSyncDataSnapshot(){
+  return JSON.stringify({
+    persons, productMap, inventory, shopping,
+    recurringTasks, onceTasks, completionLog, pointAdjustments,
+    quickTiles, erfassenTiles, deletedIds, points, monthHistory,
+    productGroups, adminPin, adminPinUpdatedAt, calEmbedUrl, calEmbedUrlUpdatedAt
+  });
+}
+
 function getAllDatabaseObject(){
   return {
-    version: 4,
+    version: 5,
     lastModified: _localModifiedTime,
     exportedAt: new Date().toISOString(),
     persons, productMap, inventory, shopping,
     recurringTasks, onceTasks, completionLog, pointAdjustments,
     quickTiles, erfassenTiles, deletedIds, points, monthHistory,
-    productGroups, adminPin, calEmbedUrl, cloudSyncUrl
+    productGroups, adminPin, adminPinUpdatedAt, calEmbedUrl, calEmbedUrlUpdatedAt, cloudSyncUrl
   };
 }
 const getAllDbObj = getAllDatabaseObject;
 
 /* ══ INTELLIGENT CONFLICT-FREE MERGE ═════════════════════════════ */
-function mergeDatabaseObject(data){
-  if(!data || typeof data !== 'object') return false;
+function mergeDatabaseObject(data, opts = {}){
+  if(!data || typeof data !== 'object') return { changed: false };
 
-  const remoteTime = data.lastModified || (data.exportedAt ? new Date(data.exportedAt).getTime() : 0);
-  const localChangedSinceLastSync = _localModifiedTime > _lastSyncTime;
+  const beforeSnap = getSyncDataSnapshot();
+  const localDirtyBeforeMerge = hasUnsyncedChanges();
+  const prevCalUrl = calEmbedUrl;
 
   // 0. Merge Tombstones (deletedIds)
   if(data.deletedIds && typeof data.deletedIds === 'object'){
@@ -1388,40 +1462,56 @@ function mergeDatabaseObject(data){
     if(deletedIds[did] < cutoff) delete deletedIds[did];
   }
 
-  // 1. Persons: union by id
+  // 1. Persons: union by id + LWW on name/emoji
   if(Array.isArray(data.persons) && data.persons.length){
     const localPersonMap = new Map(persons.map(p => [p.id, p]));
     data.persons.forEach(rp => {
-      if(!localPersonMap.has(rp.id)){
+      if(!rp || !rp.id) return;
+      const lp = localPersonMap.get(rp.id);
+      if(!lp){
         persons.push(rp);
+        localPersonMap.set(rp.id, rp);
+      } else if((rp.updatedAt || 0) > (lp.updatedAt || 0)){
+        lp.name = rp.name || lp.name;
+        lp.emoji = rp.emoji || lp.emoji;
+        lp.updatedAt = rp.updatedAt;
       }
     });
   }
 
-  // 2. Product Catalog: merge maps (keep all items unless deleted)
+  // 2. Product Catalog: purge locally deleted, merge & LWW updates
+  for(const code of Object.keys(productMap)){
+    if(deletedIds['PROD_' + code]) delete productMap[code];
+  }
   if(data.productMap && typeof data.productMap === 'object'){
-    for(const [code, p] of Object.entries(data.productMap)){
-      if(!deletedIds['PROD_' + code] && !productMap[code]){
-        productMap[code] = p;
+    for(const [code, rp] of Object.entries(data.productMap)){
+      if(!rp || deletedIds['PROD_' + code]) continue;
+      const lp = productMap[code];
+      if(!lp){
+        productMap[code] = rp;
+      } else if((rp.updatedAt || 0) > (lp.updatedAt || 0)){
+        productMap[code] = { ...lp, ...rp };
       }
     }
   }
 
-  // 3. Inventory: purge deleted, then merge
+  // 3. Inventory: purge deleted, then LWW merge
   inventory = inventory.filter(b => !deletedIds[b.id] && b.qty > 0);
-
   if(Array.isArray(data.inventory)){
     const localBatchMap = new Map(inventory.map(b => [b.id, b]));
-
     data.inventory.forEach(rb => {
-      if(deletedIds[rb.id] || (rb.qty || 0) <= 0) return;
-
+      if(!rb || deletedIds[rb.id] || (rb.qty || 0) <= 0) return;
       if(localBatchMap.has(rb.id)){
         const lb = localBatchMap.get(rb.id);
         if((rb.updatedAt || 0) > (lb.updatedAt || 0)){
-          lb.qty = rb.qty;
-          lb.location = rb.location;
-          lb.mhd = rb.mhd;
+          lb.qty       = rb.qty;
+          lb.location  = rb.location;
+          lb.mhd       = rb.mhd;
+          lb.name      = rb.name || lb.name;
+          lb.emoji     = rb.emoji || lb.emoji;
+          lb.barcode   = rb.barcode !== undefined ? rb.barcode : lb.barcode;
+          lb.kaufdatum = rb.kaufdatum !== undefined ? rb.kaufdatum : lb.kaufdatum;
+          lb.shelfLife = rb.shelfLife !== undefined ? rb.shelfLife : lb.shelfLife;
           lb.updatedAt = rb.updatedAt;
         } else if((rb.updatedAt || 0) === (lb.updatedAt || 0)){
           lb.qty = Math.min(lb.qty, rb.qty);
@@ -1431,6 +1521,7 @@ function mergeDatabaseObject(data){
         }
       } else {
         inventory.push(rb);
+        localBatchMap.set(rb.id, rb);
       }
     });
     inventory = inventory.filter(b => !deletedIds[b.id] && b.qty > 0);
@@ -1442,97 +1533,91 @@ function mergeDatabaseObject(data){
     });
   }
 
-  // 4. Shopping list: purge deleted, merge active items
+  // 4. Shopping list: purge deleted, merge active items (strict LWW by field timestamp)
   shopping = shopping.filter(s => !deletedIds[s.id]);
-
   if(Array.isArray(data.shopping)){
     const localShopMap = new Map(shopping.map(s => [s.id, s]));
-
     data.shopping.forEach(rs => {
-      if(deletedIds[rs.id]) return;
+      if(!rs || deletedIds[rs.id]) return;
 
-      const localItem = localShopMap.get(rs.id) || shopping.find(s => 
-        (rs.barcode && s.barcode === rs.barcode) || 
+      const localItem = localShopMap.get(rs.id) || shopping.find(s =>
+        (rs.groupId && s.groupId === rs.groupId) ||
+        (rs.barcode && s.barcode === rs.barcode) ||
         (s.name && rs.name && s.name.trim().toLowerCase() === rs.name.trim().toLowerCase())
       );
 
       if(localItem){
-        // In-cart status (mobile check-off vs desktop): last writer wins by cartAt
+        // In-cart status (mobile check-off vs desktop): LWW by cartAt
         if((rs.cartAt || 0) > (localItem.cartAt || 0)){
           localItem.inCart = !!rs.inCart;
           localItem.cartAt = rs.cartAt;
         }
-        // Done status (desktop check-in / bought):
-        if(rs.done && !localItem.done){
-          localItem.done = true;
-          localItem.updatedAt = Math.max(localItem.updatedAt || 0, rs.updatedAt || 0);
-        } else if(!rs.done && localItem.done){
-          if((rs.updatedAt || 0) > (localItem.updatedAt || 0)){
-            localItem.done = false;
-            localItem.updatedAt = rs.updatedAt;
-          }
-        }
-        // Quantity & details:
-        if((rs.updatedAt || 0) > (localItem.updatedAt || 0)){
-          localItem.qty = rs.qty;
-          localItem.name = rs.name || localItem.name;
-          localItem.emoji = rs.emoji || localItem.emoji;
-          localItem.updatedAt = rs.updatedAt;
-        } else {
-          localItem.qty = Math.max(localItem.qty || 1, rs.qty || 1);
-        }
-        // Manual sort order:
+        // Manual sort order: LWW by orderAt
         if((rs.orderAt || 0) > (localItem.orderAt || 0)){
           localItem.sortOrder = rs.sortOrder;
           localItem.orderAt = rs.orderAt;
         }
+        // Done, qty, name, emoji, groupId, barcode: LWW by updatedAt
+        const rUp = rs.updatedAt || 0;
+        const lUp = localItem.updatedAt || 0;
+        if(rUp > lUp){
+          localItem.done      = !!rs.done;
+          localItem.qty       = rs.qty;
+          localItem.name      = rs.name || localItem.name;
+          localItem.emoji     = rs.emoji || localItem.emoji;
+          if(rs.groupId !== undefined) localItem.groupId = rs.groupId;
+          if(rs.barcode !== undefined) localItem.barcode = rs.barcode;
+          localItem.updatedAt = rUp;
+        } else if(rUp === lUp){
+          if(rs.done) localItem.done = true;
+          localItem.qty = Math.max(localItem.qty || 1, rs.qty || 1);
+        }
       } else {
         shopping.push(rs);
+        localShopMap.set(rs.id, rs);
       }
     });
     shopping = shopping.filter(s => !deletedIds[s.id]);
   }
 
-  // 5. Tasks: keep latest completions & statuses, purge deleted
+  // 5. Tasks: keep latest completions & edits, purge deleted
   recurringTasks = recurringTasks.filter(t => !deletedIds[t.id]);
   onceTasks = onceTasks.filter(t => !deletedIds[t.id]);
 
   if(Array.isArray(data.recurringTasks)){
     const localRecMap = new Map(recurringTasks.map(t => [t.id, t]));
     data.recurringTasks.forEach(rt => {
-      if(deletedIds[rt.id]) return;
+      if(!rt || deletedIds[rt.id]) return;
       const lt = localRecMap.get(rt.id);
       if(!lt){
         recurringTasks.push(rt);
+        localRecMap.set(rt.id, rt);
       } else {
         const remoteUpdated   = rt.updatedAt || 0;
         const localUpdated    = lt.updatedAt || 0;
         const remoteCompleted = rt.lastCompleted || '';
         const localCompleted  = lt.lastCompleted || '';
 
-        // Prioritize newer completion date
-        if(remoteCompleted > localCompleted){
-          lt.lastCompleted = remoteCompleted;
-          lt.naechste = rt.naechste;
-          lt.updatedAt = Math.max(localUpdated, remoteUpdated);
-        } else if(remoteCompleted === localCompleted && remoteCompleted !== ''){
-          if((rt.naechste || '') > (lt.naechste || '')){
-            lt.naechste = rt.naechste;
-          }
-        }
-
-        // Apply remote edits if remote updatedAt is newer
         if(remoteUpdated > localUpdated){
-          lt.name = rt.name || lt.name;
-          lt.emoji = rt.emoji || lt.emoji;
-          lt.punkte = rt.punkte !== undefined ? rt.punkte : lt.punkte;
-          lt.rhythm = rt.rhythm || lt.rhythm;
+          lt.name      = rt.name || lt.name;
+          lt.emoji     = rt.emoji || lt.emoji;
+          lt.punkte    = rt.punkte !== undefined ? rt.punkte : lt.punkte;
+          lt.rhythm    = rt.rhythm || lt.rhythm;
           lt.rhythmDay = rt.rhythmDay !== undefined ? rt.rhythmDay : lt.rhythmDay;
           if(remoteCompleted >= localCompleted){
-            lt.naechste = rt.naechste || lt.naechste;
+            lt.naechste      = rt.naechste || lt.naechste;
             lt.lastCompleted = rt.lastCompleted || lt.lastCompleted;
           }
           lt.updatedAt = remoteUpdated;
+        } else if(remoteCompleted > localCompleted){
+          // Newer completion always wins even if timestamps were close
+          lt.lastCompleted = remoteCompleted;
+          lt.naechste      = rt.naechste || lt.naechste;
+          lt.updatedAt     = Math.max(localUpdated, remoteUpdated);
+        } else if(remoteUpdated === localUpdated && remoteCompleted === localCompleted && remoteCompleted !== ''){
+          if((rt.naechste || '') > (lt.naechste || '')){
+            lt.naechste = rt.naechste;
+          }
         }
       }
     });
@@ -1541,140 +1626,208 @@ function mergeDatabaseObject(data){
   if(Array.isArray(data.onceTasks)){
     const localOnceMap = new Map(onceTasks.map(t => [t.id, t]));
     data.onceTasks.forEach(ot => {
-      if(deletedIds[ot.id]) return;
+      if(!ot || deletedIds[ot.id]) return;
       const lt = localOnceMap.get(ot.id);
       if(!lt){
         onceTasks.push(ot);
+        localOnceMap.set(ot.id, ot);
       } else {
         const remoteUpdated = ot.updatedAt || 0;
         const localUpdated  = lt.updatedAt || 0;
 
-        // If remote marked it as completed:
-        if(ot.done && !lt.done){
-          lt.done = true;
-          lt.doneVon = ot.doneVon || lt.doneVon;
-          lt.doneAm = ot.doneAm || lt.doneAm;
-          lt.updatedAt = Math.max(localUpdated, remoteUpdated);
-        }
-
-        // If remote has newer edit:
         if(remoteUpdated > localUpdated){
-          lt.name = ot.name || lt.name;
-          lt.emoji = ot.emoji || lt.emoji;
-          lt.punkte = ot.punkte !== undefined ? ot.punkte : lt.punkte;
-          lt.faellig = ot.faellig || lt.faellig;
-          if(ot.done){
-            lt.done = true;
-            lt.doneVon = ot.doneVon || lt.doneVon;
-            lt.doneAm = ot.doneAm || lt.doneAm;
-          }
+          lt.name      = ot.name || lt.name;
+          lt.emoji     = ot.emoji || lt.emoji;
+          lt.punkte    = ot.punkte !== undefined ? ot.punkte : lt.punkte;
+          lt.faellig   = ot.faellig || lt.faellig;
+          lt.done      = !!ot.done;
+          lt.doneVon   = ot.doneVon !== undefined ? ot.doneVon : lt.doneVon;
+          lt.doneAm    = ot.doneAm !== undefined ? ot.doneAm : lt.doneAm;
           lt.updatedAt = remoteUpdated;
+        } else if(remoteUpdated === localUpdated && ot.done && !lt.done){
+          lt.done    = true;
+          lt.doneVon = ot.doneVon || lt.doneVon;
+          lt.doneAm  = ot.doneAm || lt.doneAm;
         }
       }
     });
   }
 
-  // 6. Logs & Point Adjustments: union by id
+  // 6. Logs & Point Adjustments: union by id + track new remote entries for exact point merge
+  const newRemoteLogs = [];
   if(Array.isArray(data.completionLog)){
     const seenLog = new Set(completionLog.map(l => l.id));
     data.completionLog.forEach(l => {
-      if(!seenLog.has(l.id)){
+      if(l && l.id && !seenLog.has(l.id)){
         completionLog.push(l);
         seenLog.add(l.id);
+        newRemoteLogs.push(l);
       }
     });
     completionLog.sort((a,b) => (b.date||'').localeCompare(a.date||''));
     if(completionLog.length > 250) completionLog.length = 250;
   }
 
+  const newRemoteAdjs = [];
   if(Array.isArray(data.pointAdjustments)){
     const seenAdj = new Set(pointAdjustments.map(a => a.id));
     data.pointAdjustments.forEach(a => {
-      if(!seenAdj.has(a.id)){
+      if(a && a.id && !seenAdj.has(a.id)){
         pointAdjustments.push(a);
         seenAdj.add(a.id);
+        newRemoteAdjs.push(a);
       }
     });
   }
 
-  // 7. Quick Tiles: union by id
+  // 7. Quick Tiles & Erfassen Tiles: purge deleted, union by id + LWW
+  quickTiles = quickTiles.filter(t => !deletedIds[t.id]);
   if(Array.isArray(data.quickTiles)){
-    const seenQ = new Set(quickTiles.map(t => t.id));
+    const localQMap = new Map(quickTiles.map(t => [t.id, t]));
     data.quickTiles.forEach(t => {
-      if(deletedIds[t.id]) return;
-      if(!seenQ.has(t.id)) quickTiles.push(t);
-      else {
-        const lt = quickTiles.find(x => x.id === t.id);
-        if(lt && (t.updatedAt || 0) > (lt.updatedAt || 0)) Object.assign(lt, t);
+      if(!t || deletedIds[t.id]) return;
+      const lt = localQMap.get(t.id);
+      if(!lt){
+        quickTiles.push(t);
+        localQMap.set(t.id, t);
+      } else if((t.updatedAt || 0) > (lt.updatedAt || 0)){
+        Object.assign(lt, t);
       }
     });
-    quickTiles = quickTiles.filter(t => !deletedIds[t.id]);
-  }
-  if(Array.isArray(data.erfassenTiles)){
-    const seenE = new Set(erfassenTiles.map(t => t.id));
-    data.erfassenTiles.forEach(t => { if(!seenE.has(t.id) && !deletedIds[t.id]) erfassenTiles.push(t); });
   }
 
-  // 8. Points & History:
+  erfassenTiles = erfassenTiles.filter(t => !deletedIds[t.id]);
+  if(Array.isArray(data.erfassenTiles)){
+    const localEMap = new Map(erfassenTiles.map(t => [t.id, t]));
+    data.erfassenTiles.forEach(t => {
+      if(!t || deletedIds[t.id]) return;
+      const lt = localEMap.get(t.id);
+      if(!lt){
+        erfassenTiles.push(t);
+        localEMap.set(t.id, t);
+      } else if((t.updatedAt || 0) > (lt.updatedAt || 0)){
+        Object.assign(lt, t);
+      }
+    });
+  }
+
+  // 8. Points & History: exact delta merge supporting concurrent tasks & negative adjustments
   if(data.points && typeof data.points === 'object'){
-    if(data.points.monat === points.monat){
-      persons.forEach(p => {
-        points[p.id] = Math.max(points[p.id] || 0, data.points[p.id] || 0);
-      });
-    } else if(data.points.monat > points.monat){
-      points = data.points;
+    const remoteMonat = data.points.monat || '';
+    const localMonat  = points.monat || mk();
+    if(remoteMonat > localMonat){
+      points = { ...data.points };
+    } else if(remoteMonat === localMonat){
+      if(!localDirtyBeforeMerge){
+        // No unpushed local changes -> cloud points are authoritative (including negative adjustments)
+        persons.forEach(p => {
+          if(data.points[p.id] !== undefined) points[p.id] = data.points[p.id];
+        });
+      } else {
+        // Concurrent local & remote changes -> apply exact deltas from new remote logs & adjustments
+        const curMonthPrefix = localMonat;
+        let appliedDelta = false;
+        newRemoteLogs.forEach(l => {
+          if((l.date || '').startsWith(curMonthPrefix)){
+            const pIds = Array.isArray(l.persons) ? l.persons : (l.person ? [l.person] : []);
+            pIds.forEach(pid => {
+              points[pid] = (points[pid] || 0) + (Number(l.pts) || 0);
+              appliedDelta = true;
+            });
+          }
+        });
+        newRemoteAdjs.forEach(a => {
+          if((a.date || '').startsWith(curMonthPrefix) && a.personId){
+            points[a.personId] = (points[a.personId] || 0) + (Number(a.delta) || 0);
+            appliedDelta = true;
+          }
+        });
+        // Fallback for brand-new device with 0 local points & legacy cloud data without logs
+        if(!appliedDelta){
+          const allLocalZero = persons.every(p => (points[p.id] || 0) === 0);
+          if(allLocalZero){
+            persons.forEach(p => {
+              if(data.points[p.id] !== undefined) points[p.id] = data.points[p.id];
+            });
+          }
+        }
+      }
     }
   }
+  persons.forEach(p => { if(points[p.id] === undefined) points[p.id] = 0; });
+
   if(Array.isArray(data.monthHistory)){
     const seenMon = new Set(monthHistory.map(m => m.monat));
-    data.monthHistory.forEach(m => { if(!seenMon.has(m.monat)) monthHistory.push(m); });
+    data.monthHistory.forEach(m => { if(m && m.monat && !seenMon.has(m.monat)){ monthHistory.push(m); seenMon.add(m.monat); } });
   }
 
-  // 9. Product Groups: union by id and merge barcodes
+  // 9. Product Groups: purge locally deleted, union by id + LWW on name/emoji/barcodes
+  productGroups = productGroups.filter(g => !deletedIds['GRP_' + g.id]);
   if(Array.isArray(data.productGroups)){
     const localGroupMap = new Map(productGroups.map(g => [g.id, g]));
     data.productGroups.forEach(rg => {
-      if(deletedIds['GRP_' + rg.id]) return;
-      if(!localGroupMap.has(rg.id)){
+      if(!rg || deletedIds['GRP_' + rg.id]) return;
+      const lg = localGroupMap.get(rg.id);
+      if(!lg){
         productGroups.push(rg);
-      } else {
-        const lg = localGroupMap.get(rg.id);
-        lg.name = rg.name || lg.name;
-        lg.emoji = rg.emoji || lg.emoji;
+        localGroupMap.set(rg.id, rg);
+      } else if((rg.updatedAt || 0) > (lg.updatedAt || 0)){
+        lg.name      = rg.name || lg.name;
+        lg.emoji     = rg.emoji || lg.emoji;
+        lg.barcodes  = Array.isArray(rg.barcodes) ? [...rg.barcodes] : [];
+        lg.updatedAt = rg.updatedAt;
+      } else if((rg.updatedAt || 0) === (lg.updatedAt || 0)){
         lg.barcodes = Array.from(new Set([...(lg.barcodes || []), ...(rg.barcodes || [])]));
       }
     });
   }
 
-  // 10. Admin PIN: take remote if updated
+  // 10. Admin PIN: LWW via adminPinUpdatedAt (with legacy 0000 fallback)
   if(data.adminPin && typeof data.adminPin === 'string'){
-    if(adminPin === '0000' && data.adminPin !== '0000'){
+    const rPinAt = data.adminPinUpdatedAt || 0;
+    if(rPinAt > (adminPinUpdatedAt || 0)){
       adminPin = data.adminPin;
-      sv('adminPin', adminPin);
+      adminPinUpdatedAt = rPinAt;
+    } else if(rPinAt === 0 && adminPinUpdatedAt === 0 && adminPin === '0000' && data.adminPin !== '0000'){
+      adminPin = data.adminPin;
     }
   }
 
-  // Update timestamps
-  _lastSyncTime = Math.max(remoteTime, Date.now());
-  sv('_lastSyncTime', _lastSyncTime);
-
-  if(!localChangedSinceLastSync){
-    _localModifiedTime = _lastSyncTime;
-  } else {
-    _localModifiedTime = _lastSyncTime + 1; // still has un-uploaded local changes
+  // 11. Calendar Embed URL: LWW via calEmbedUrlUpdatedAt (with empty fallback)
+  if(typeof data.calEmbedUrl === 'string'){
+    const rCalAt = data.calEmbedUrlUpdatedAt || 0;
+    if(rCalAt > (calEmbedUrlUpdatedAt || 0)){
+      calEmbedUrl = data.calEmbedUrl;
+      calEmbedUrlUpdatedAt = rCalAt;
+    } else if(!calEmbedUrl && data.calEmbedUrl){
+      calEmbedUrl = data.calEmbedUrl;
+    }
   }
-  sv('_localModifiedTime', _localModifiedTime);
 
-  persist(true, true);
-  renderAll();
-  updateSyncStatusUI('online');
+  const afterSnap = getSyncDataSnapshot();
+  const changed = afterSnap !== beforeSnap;
 
-  return true;
+  if(changed){
+    persist(true, true);
+    if(calEmbedUrl !== prevCalUrl && typeof applyEmbed === 'function'){
+      applyEmbed(calEmbedUrl);
+    }
+    if(!opts.deferRender){
+      renderAll();
+    }
+  }
+
+  return { changed };
 }
 
 function loadDatabaseObject(data){
   if(!data || typeof data !== 'object') throw new Error('Ungültiges Datenbankformat');
-  mergeDatabaseObject(data);
+  const res = mergeDatabaseObject(data);
+  if(res.changed){
+    _localRev += 1;
+    sv('_localRev', _localRev);
+    if(cloudSyncUrl) queueLiveSync();
+  }
 }
 
 /* ══ TWO-WAY SYNC (PULL -> MERGE -> PUSH) ═══════════════════════ */
@@ -1690,103 +1843,148 @@ async function syncCloud(isManual = false){
     return false;
   }
 
+  if(typeof navigator !== 'undefined' && navigator.onLine === false){
+    updateSyncStatusUI('offline');
+    if(isManual) toast('📡 Offline – Synchronisierung startet sobald wieder Verbindung besteht', 'warn');
+    return false;
+  }
+
   cloudSyncUrl = url;
   sv('cloudSyncUrl', cloudSyncUrl);
 
   resetStuckSyncFlags();
   if(_syncInProgress){
     _syncAgainQueued = true;
-    return;
+    return false;
   }
 
   _syncInProgress = true;
   _liveSyncStartedAt = Date.now();
-  updateSyncStatusUI('syncing');
+  // Only pulse status dot if pushing or manually triggered (keeps 10s background poll quiet)
+  if(isManual || hasUnsyncedChanges()){
+    updateSyncStatusUI('syncing');
+  }
   if(isManual) toast('⏳ Synchronisiere mit Google Sheets…');
 
   let success = false;
+  let dataChanged = false;
   try {
     const now = Date.now();
-    let fetchedData = null;
+    let pullResult = { status: 'invalid', data: null, rawStr: '' };
 
-    // 1. PULL: Fast direct fetch (4s timeout)
+    // 1. PULL: Direct fetch (8s timeout for Google Apps Script cold starts)
     try {
       const res = await fetchT(url + (url.includes('?') ? '&' : '?') + '_t=' + now, {
         method: 'GET',
         redirect: 'follow',
         headers: { 'Accept': 'application/json, text/plain, */*' }
-      }, 4000);
+      }, 8000);
       if(res.ok){
         const text = await res.text();
-        fetchedData = parseCloudPayload(text);
+        pullResult = parseCloudResponse(text);
       }
     } catch(fetchErr){
-      // Try JSONP fallback
+      // Fall through to JSONP fallback
     }
 
-    // 2. PULL FALLBACK: JSONP (5s timeout)
-    if(!fetchedData){
+    // 2. PULL FALLBACK: JSONP (8s timeout)
+    if(pullResult.status === 'invalid'){
       try {
         const rawJsonp = await fetchViaJsonp(url);
-        fetchedData = parseCloudPayload(rawJsonp);
+        pullResult = parseCloudResponse(rawJsonp);
       } catch(jsonpErr){
-        // Pull failed
+        // Pull failed completely
       }
+    }
+
+    // SAFETY RULE: Never push if PULL failed (network error / timeout / HTML error page)!
+    if(pullResult.status === 'invalid'){
+      updateSyncStatusUI('error');
+      if(isManual) toast('❌ Cloud nicht erreichbar – Upload zum Schutz vor Datenverlust abgebrochen', 'err');
+      return false;
+    }
+
+    // Fast path: Cloud payload identical to last seen AND no local edits pending -> zero work, no flicker
+    const cloudSig = pullResult.status === 'ok' ? hashPayload(pullResult.rawStr) : 'EMPTY';
+    if(pullResult.status === 'ok' && !hasUnsyncedChanges() && cloudSig === _lastCloudSignature){
+      _lastSyncTime = Date.now();
+      sv('_lastSyncTime', _lastSyncTime);
+      _lastSyncCompletedAt = _lastSyncTime;
+      updateSyncStatusUI('online');
+      if(isManual) toast('☁️ Bereits auf dem neuesten Stand!');
+      return true;
     }
 
     // 3. MERGE: Apply remote data to local state
-    const hadLocalChanges = _localModifiedTime > _lastSyncTime;
-    if(fetchedData){
-      mergeDatabaseObject(fetchedData);
+    if(pullResult.status === 'ok' && pullResult.data){
+      const mergeRes = mergeDatabaseObject(pullResult.data, { deferRender: true });
+      dataChanged = mergeRes.changed;
     }
 
-    // 4. PUSH: If local had changes OR cloud was empty, push merged database
-    if(hadLocalChanges || !fetchedData){
+    // 4. PUSH: Only if local has unsynced changes OR cloud was genuinely empty
+    const needPush = hasUnsyncedChanges() || pullResult.status === 'empty';
+    if(needPush){
+      updateSyncStatusUI('syncing');
+      const revSnapshot = _localRev;
       const payload = JSON.stringify(getAllDatabaseObject());
       let pushOk = false;
+      let usedNoCors = false;
+
       try {
-        await fetchT(url, {
+        const postRes = await fetchT(url, {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
           body: payload,
           redirect: 'follow'
-        }, 8000);
-        pushOk = true;
+        }, 10000);
+        if(postRes.ok){
+          const postTxt = await postRes.text().catch(() => '');
+          if(!postTxt.trim().startsWith('<')){
+            pushOk = true;
+          }
+        }
       } catch(err){
-        try {
-          await fetchT(url, {
-            method: 'POST',
-            mode: 'no-cors',
-            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-            body: payload
-          }, 8000);
-          pushOk = true;
-        } catch(err2){
-          console.warn('Push error:', err2);
+        if(typeof navigator === 'undefined' || navigator.onLine !== false){
+          try {
+            await fetchT(url, {
+              method: 'POST',
+              mode: 'no-cors',
+              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+              body: payload
+            }, 10000);
+            pushOk = true;
+            usedNoCors = true;
+          } catch(err2){
+            console.warn('Push error:', err2);
+          }
         }
       }
 
       if(pushOk){
-        _lastSyncTime = Math.max(_lastSyncTime, _localModifiedTime, Date.now());
-        _localModifiedTime = _lastSyncTime;
+        // Only mark revSnapshot as synced – if user edited DURING push, _localRev > revSnapshot triggers another sync!
+        _syncedRev = Math.max(_syncedRev, revSnapshot);
+        sv('_syncedRev', _syncedRev);
+        _lastSyncTime = Date.now();
         sv('_lastSyncTime', _lastSyncTime);
-        sv('_localModifiedTime', _localModifiedTime);
+        _lastSyncCompletedAt = _lastSyncTime;
+        _lastCloudSignature = usedNoCors ? '' : hashPayload(payload);
+        if(_localRev > revSnapshot){
+          _syncAgainQueued = true;
+        }
         success = true;
       }
     } else {
-      // Pull only was sufficient
-      if(fetchedData){
-        _lastSyncTime = Math.max(_lastSyncTime, Date.now());
-        _localModifiedTime = _lastSyncTime;
-        sv('_lastSyncTime', _lastSyncTime);
-        sv('_localModifiedTime', _localModifiedTime);
-        success = true;
-      }
+      // Pull + merge was sufficient
+      _lastSyncTime = Date.now();
+      sv('_lastSyncTime', _lastSyncTime);
+      _lastSyncCompletedAt = _lastSyncTime;
+      _lastCloudSignature = cloudSig;
+      success = true;
     }
 
     if(success){
       updateSyncStatusUI('online');
-      renderAll();
+      if(dataChanged) renderAll();
       if(isManual) toast('☁️ Erfolgreich synchronisiert!');
     } else {
       updateSyncStatusUI('error');
@@ -1804,6 +2002,10 @@ async function syncCloud(isManual = false){
 
 function queueLiveSync(){
   if(!cloudSyncUrl) return;
+  if(typeof navigator !== 'undefined' && navigator.onLine === false){
+    updateSyncStatusUI('offline');
+    return;
+  }
   updateSyncStatusUI('syncing');
   clearTimeout(_liveSyncTimer);
   _liveSyncTimer = setTimeout(async () => {
@@ -1915,9 +2117,9 @@ function applyEmbed(url){
   if(url){ let u=url; if(!u.includes('showTitle')) u+=(u.includes('?')?'&':'?')+'showTitle=0&showNav=1&showPrint=0&showTabs=1'; frame.src=u; setup.style.display='none'; wrap.classList.add('vis') }
   else{ setup.style.display=''; wrap.classList.remove('vis') }
 }
-function saveCalUrl(){ const url=extractSrc(document.getElementById('gcal-url-inp').value); if(!url){ toast('Ungültige URL','warn'); return } calEmbedUrl=url; persist(); applyEmbed(url); toast('✅ Kalender verbunden!') }
+function saveCalUrl(){ const url=extractSrc(document.getElementById('gcal-url-inp').value); if(!url){ toast('Ungültige URL','warn'); return } calEmbedUrl=url; calEmbedUrlUpdatedAt=Date.now(); persist(); applyEmbed(url); toast('✅ Kalender verbunden!') }
 function openCalSettings(){ document.getElementById('cal-inp').value=calEmbedUrl||''; openM('m-cal') }
-function saveCalFromModal(){ const url=extractSrc(document.getElementById('cal-inp').value); if(!url){ toast('Ungültige URL','warn'); return } calEmbedUrl=url; persist(); applyEmbed(url); closeM('m-cal'); toast('✅ Kalender aktualisiert!') }
+function saveCalFromModal(){ const url=extractSrc(document.getElementById('cal-inp').value); if(!url){ toast('Ungültige URL','warn'); return } calEmbedUrl=url; calEmbedUrlUpdatedAt=Date.now(); persist(); applyEmbed(url); closeM('m-cal'); toast('✅ Kalender aktualisiert!') }
 
 /* ══ DATE MODE TOGGLE ═══════════════════════════════════════════ */
 function setDateMode(prefix,mode){
@@ -2034,9 +2236,9 @@ function saveEtile(){
   const editId  = document.getElementById('etile-edit-id').value;
   if(editId){
     const t = erfassenTiles.find(t=>t.id===editId);
-    if(t){ t.emoji = _etileEmoji; t.label = label; t.barcode = barcode; }
+    if(t){ t.emoji = _etileEmoji; t.label = label; t.barcode = barcode; t.updatedAt = Date.now(); }
   } else {
-    erfassenTiles.push({ id: uid(), emoji: _etileEmoji, label, barcode });
+    erfassenTiles.push({ id: uid(), emoji: _etileEmoji, label, barcode, updatedAt: Date.now() });
   }
   persist(); closeM('m-new-etile'); renderErfassenQuickTiles();
   toast(`⚡ Kachel "${label}" gespeichert`);
@@ -2044,6 +2246,7 @@ function saveEtile(){
 
 function deleteEtile(id, e){
   e.stopPropagation();
+  deletedIds[id] = Date.now();
   erfassenTiles = erfassenTiles.filter(t => t.id !== id);
   persist(); renderErfassenQuickTiles();
 }
@@ -2198,7 +2401,8 @@ function saveNewProduct(){
   if(!name){ toast('Bitte Namen eingeben','warn'); return; }
 
   // Save/update catalog product
-  productMap[code] = { barcode:code, name, emoji:_foodEmoji, location, defaultShelfLife:shelfLife||null };
+  delete deletedIds['PROD_' + code];
+  productMap[code] = { barcode:code, name, emoji:_foodEmoji, location, defaultShelfLife:shelfLife||null, updatedAt:Date.now() };
   // Push independent batch to inventory
   inventory.push({ id:uid(), barcode:code, name, emoji:_foodEmoji, location, qty, mhd, kaufdatum, shelfLife, updatedAt:Date.now() });
 
@@ -2219,7 +2423,7 @@ function saveExistProd(){
   const {mhd,kaufdatum,shelfLife} = getDateFromForm('ep');
   const p = productMap[code]; if(!p) return;
 
-  if(shelfLife && !p.defaultShelfLife){ p.defaultShelfLife = shelfLife; }
+  if(shelfLife && !p.defaultShelfLife){ p.defaultShelfLife = shelfLife; p.updatedAt = Date.now(); }
   // Push as separate independent batch with product name and updatedAt
   inventory.push({ id:uid(), barcode:code, name:p.name, emoji:p.emoji, location, qty, mhd, kaufdatum, shelfLife, updatedAt:Date.now() });
 
@@ -2321,8 +2525,18 @@ function entnehmenBatch(batchId){
   );
 
   if(existingShop){
-    existingShop.qty += 1;
-    existingShop.updatedAt = Date.now();
+    const nowTs = Date.now();
+    if(existingShop.done){
+      existingShop.done = false;
+      existingShop.qty = 1;
+    } else {
+      existingShop.qty += 1;
+    }
+    if(existingShop.inCart){
+      existingShop.inCart = false;
+      existingShop.cartAt = nowTs;
+    }
+    existingShop.updatedAt = nowTs;
     if(grp){
       existingShop.name = grp.name;
       existingShop.emoji = shopEmoji;
@@ -2420,7 +2634,7 @@ function saveManualShoppingItem(){
   const barcode = document.getElementById('shop-catalog-select').value || null;
   if(!name){ toast('Bitte Artikelnamen angeben','warn'); return; }
 
-  shopping.push({ id:uid(), barcode, name, emoji:_shopEmoji, qty, done:false });
+  shopping.push({ id:uid(), barcode, name, emoji:_shopEmoji, qty, done:false, updatedAt:Date.now() });
   persist(); closeM('m-add-shop');
   toast(`🛒 ${name} zur Einkaufsliste hinzugefügt`);
   renderShopping();
@@ -2491,13 +2705,14 @@ function confirmShopCheckin(){
 
   // Register in catalog if not yet known
   if(!productMap[barcode]){
+    delete deletedIds['PROD_' + barcode];
     productMap[barcode] = {
-      barcode, name: item.name, emoji: item.emoji, location, defaultShelfLife: shelfLife || null
+      barcode, name: item.name, emoji: item.emoji, location, defaultShelfLife: shelfLife || null, updatedAt: Date.now()
     };
   }
 
   // Add batch to inventory
-  inventory.push({ id:uid(), barcode, name:item.name, emoji:item.emoji, location, qty, mhd, kaufdatum, shelfLife });
+  inventory.push({ id:uid(), barcode, name:item.name, emoji:item.emoji, location, qty, mhd, kaufdatum, shelfLife, updatedAt: Date.now() });
 
   // Mark item as done
   item.done = true;
@@ -2948,6 +3163,7 @@ function saveChangePin(){
   }
 
   adminPin = np;
+  adminPinUpdatedAt = Date.now();
   persist();
   closeM('m-change-pin');
   toast('✅ PIN erfolgreich geändert!');
@@ -3079,7 +3295,7 @@ function saveKachel(){
     if(t){ t.name = name; t.punkte = pts; t.emoji = _kachelEmoji; t.updatedAt = Date.now(); }
     toast(`✅ Schnellaufgabe „${name}" aktualisiert`);
   } else {
-    quickTiles.push({ id:uid(), emoji:_kachelEmoji, name, punkte:pts });
+    quickTiles.push({ id:uid(), emoji:_kachelEmoji, name, punkte:pts, updatedAt:Date.now() });
     toast(`✅ Schnellaufgabe „${name}" erstellt`);
   }
   persist(); closeM('m-new-kachel'); renderKacheln();
@@ -3683,12 +3899,14 @@ function saveProductGroup(){
   const name = document.getElementById('pg-name').value.trim();
   if(!name){ toast('Bitte Gruppenname eingeben','warn'); return; }
 
+  const nowTs = Date.now();
   if(id){
     const g = productGroups.find(x => x.id === id);
     if(g){
       g.name = name;
       g.emoji = _groupEmoji;
       g.barcodes = [..._activeGroupBarcodes];
+      g.updatedAt = nowTs;
     }
   } else {
     const newId = 'grp_' + uid().slice(0,6);
@@ -3696,14 +3914,21 @@ function saveProductGroup(){
       id: newId,
       name,
       emoji: _groupEmoji,
-      barcodes: [..._activeGroupBarcodes]
+      barcodes: [..._activeGroupBarcodes],
+      updatedAt: nowTs
     });
   }
 
   // Update groupId in productMap
   const effectiveId = id || productGroups[productGroups.length - 1].id;
+  Object.values(productMap).forEach(p => {
+    if(p.groupId === effectiveId && !_activeGroupBarcodes.includes(p.barcode)){
+      delete p.groupId;
+      p.updatedAt = nowTs;
+    }
+  });
   _activeGroupBarcodes.forEach(b => {
-    if(productMap[b]) productMap[b].groupId = effectiveId;
+    if(productMap[b]){ productMap[b].groupId = effectiveId; productMap[b].updatedAt = nowTs; }
   });
 
   persist();
@@ -3790,41 +4015,49 @@ function saveCatalogProductEdit(){
   if(!name){ toast('Bitte Produktnamen angeben','warn'); return; }
   if(!newBarcode){ toast('Bitte Barcode/Code angeben','warn'); return; }
 
+  const nowTs = Date.now();
   if(origBarcode && origBarcode !== newBarcode){
+    deletedIds['PROD_' + origBarcode] = nowTs;
     delete productMap[origBarcode];
     // update inventory batches barcodes
-    inventory.forEach(i => { if(i.barcode === origBarcode) i.barcode = newBarcode; });
-    shopping.forEach(s => { if(s.barcode === origBarcode) s.barcode = newBarcode; });
+    inventory.forEach(i => { if(i.barcode === origBarcode){ i.barcode = newBarcode; i.updatedAt = nowTs; } });
+    shopping.forEach(s => { if(s.barcode === origBarcode){ s.barcode = newBarcode; s.updatedAt = nowTs; } });
     // update barcodes in groups
     productGroups.forEach(g => {
       if(g.barcodes && g.barcodes.includes(origBarcode)){
         g.barcodes = g.barcodes.map(b => b === origBarcode ? newBarcode : b);
+        g.updatedAt = nowTs;
       }
     });
   }
 
+  delete deletedIds['PROD_' + newBarcode];
   productMap[newBarcode] = {
     barcode: newBarcode,
     name,
     emoji: _catEmoji,
     location,
     defaultShelfLife: shelf,
-    groupId: groupId || null
+    groupId: groupId || null,
+    updatedAt: nowTs
   };
 
   // Sync group barcodes array
   productGroups.forEach(g => {
     if(g.id === groupId){
       if(!g.barcodes) g.barcodes = [];
-      if(!g.barcodes.includes(newBarcode)) g.barcodes.push(newBarcode);
+      if(!g.barcodes.includes(newBarcode)){ g.barcodes.push(newBarcode); g.updatedAt = nowTs; }
     } else {
-      if(g.barcodes) g.barcodes = g.barcodes.filter(b => b !== newBarcode);
+      if(g.barcodes && g.barcodes.includes(newBarcode)){
+        g.barcodes = g.barcodes.filter(b => b !== newBarcode);
+        g.updatedAt = nowTs;
+      }
     }
   });
 
   // Update existing inventory batches with new name/emoji
   inventory.forEach(i => {
-    if(i.barcode === newBarcode){ i.name = name; i.emoji = _catEmoji; }
+    if(i.barcode === newBarcode){ i.name = name; i.emoji = _catEmoji; i.updatedAt = nowTs; }
   });
 
   persist();
@@ -3933,10 +4166,10 @@ function savePersonEdit(){
 
   if(id){
     const p = persons.find(x => x.id === id);
-    if(p){ p.name = name; p.emoji = _userEmoji; }
+    if(p){ p.name = name; p.emoji = _userEmoji; p.updatedAt = Date.now(); }
   } else {
     const newId = name.toLowerCase().replace(/[^a-z0-9]/g,'') + '_' + uid().slice(0,4);
-    persons.push({ id: newId, name, emoji: _userEmoji });
+    persons.push({ id: newId, name, emoji: _userEmoji, updatedAt: Date.now() });
     points[newId] = 0;
   }
   persist(); closeM('m-person-edit');
@@ -4017,11 +4250,19 @@ function handleImportDatabase(e){
 
 function confirmResetDatabase(){
   if(confirm('ACHTUNG: Möchtest du wirklich eine neue, leere Datenbank erstellen? Alle Bestände, Produkte und Aufgaben werden zurückgesetzt!')){
+    const nowTs = Date.now();
+    Object.keys(productMap).forEach(code => { deletedIds['PROD_' + code] = nowTs; });
+    inventory.forEach(i => { if(i.id) deletedIds[i.id] = nowTs; });
+    shopping.forEach(s => { if(s.id) deletedIds[s.id] = nowTs; });
+    recurringTasks.forEach(t => { if(t.id) deletedIds[t.id] = nowTs; });
+    onceTasks.forEach(t => { if(t.id) deletedIds[t.id] = nowTs; });
+    productGroups.forEach(g => { if(g.id) deletedIds['GRP_' + g.id] = nowTs; });
     productMap = {};
     inventory = [];
     shopping = [];
     recurringTasks = [];
     onceTasks = [];
+    productGroups = [];
     completionLog = [];
     pointAdjustments = [];
     points = { monat: mk() };
@@ -4041,12 +4282,17 @@ function openCloudSyncModal(){
 function saveCloudSyncUrl(){
   const rawUrl = document.getElementById('cs-url-input').value;
   cloudSyncUrl = cleanGoogleUrl(rawUrl);
-  persist(true);
+  _lastCloudSignature = '';
+  sv('cloudSyncUrl', cloudSyncUrl);
   closeM('m-cloud-sync');
-  updateSyncStatusUI('online');
-  toast('✅ Google Sheets URL gespeichert');
-  // Attempt initial sync
-  queueLiveSync();
+  if(cloudSyncUrl){
+    updateSyncStatusUI('syncing');
+    toast('✅ Google Sheets URL gespeichert');
+    syncCloud(false);
+  } else {
+    updateSyncStatusUI('offline');
+    toast('ℹ️ Cloud-Sync deaktiviert');
+  }
 }
 
 // (Sync handlers moved to unified engine above)
@@ -4084,42 +4330,81 @@ if(cloudSyncUrl){
   updateSyncStatusUI('offline');
 }
 
-// 1. Instant sync when switching back to tab / unlocking device
+// 1. Instant sync when switching back to tab / unlocking device + flush when leaving
 function onAppResume(){
   if(document.visibilityState !== 'visible') return;
   _shopDragging = false;
   resetStuckSyncFlags();
-  renderAll();
   if(!cloudSyncUrl) return;
+  if(typeof navigator !== 'undefined' && navigator.onLine === false){
+    updateSyncStatusUI('offline');
+    return;
+  }
+  // Avoid redundant triple-triggers (visibilitychange + focus + pageshow firing together)
+  if(!hasUnsyncedChanges() && Date.now() - _lastSyncCompletedAt < 1500) return;
   syncCloud(false).catch(()=>{});
 }
-document.addEventListener('visibilitychange', onAppResume);
+function onAppHide(){
+  if(_liveSyncTimer !== null && cloudSyncUrl){
+    clearTimeout(_liveSyncTimer);
+    _liveSyncTimer = null;
+    syncCloud(false).catch(()=>{});
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  if(document.visibilityState === 'visible') onAppResume();
+  else onAppHide();
+});
 window.addEventListener('focus', onAppResume);
+window.addEventListener('pageshow', onAppResume);
+window.addEventListener('pagehide', onAppHide);
+window.addEventListener('online', () => {
+  if(cloudSyncUrl) syncCloud(false).catch(()=>{});
+});
+window.addEventListener('offline', () => {
+  updateSyncStatusUI('offline');
+});
 
-// 2. Periodic background check every 10 seconds (only when tab is active/visible)
+// 2. Periodic background check every 10 seconds (only when tab is active/visible and online)
 setInterval(() => {
   resetStuckSyncFlags();
-  if (document.visibilityState === 'visible' && cloudSyncUrl && !_syncInProgress) {
+  if (document.visibilityState === 'visible' && cloudSyncUrl && !_syncInProgress && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
     syncCloud(false).catch(()=>{});
   }
 }, 10000);
 
 // 3. LocalStorage cross-tab sync (if multiple tabs are open on the same device)
+const _STORAGE_SYNC_KEYS = new Set([
+  'persons','inventory','shopping','recurringTasks','onceTasks','points','monthHistory',
+  'completionLog','pointAdjustments','productMap','quickTiles','erfassenTiles','deletedIds',
+  'productGroups','adminPin','adminPinUpdatedAt','calEmbedUrl','calEmbedUrlUpdatedAt',
+  'cloudSyncUrl','_localRev','_syncedRev'
+]);
 window.addEventListener('storage', e => {
-  if(['inventory','shopping','recurringTasks','onceTasks','points','completionLog','pointAdjustments','productMap','quickTiles','erfassenTiles','deletedIds','productGroups','adminPin'].includes(e.key)){
-    inventory        = ld('inventory',        []);
-    shopping         = ld('shopping',         []);
-    recurringTasks   = ld('recurringTasks',   []);
-    onceTasks        = ld('onceTasks',        []);
-    completionLog    = ld('completionLog',    []);
-    pointAdjustments = ld('pointAdjustments', []);
-    productMap       = ld('productMap',       {});
-    quickTiles       = ld('quickTiles',       []);
-    erfassenTiles    = ld('erfassenTiles',    []);
-    deletedIds       = ld('deletedIds',       {});
-    points           = ld('points',           {});
-    productGroups    = ld('productGroups',    []);
-    adminPin         = ld('adminPin',         '0000');
+  if(e.key && _STORAGE_SYNC_KEYS.has(e.key)){
+    const prevCal = calEmbedUrl;
+    persons              = ld('persons',              persons);
+    inventory            = ld('inventory',            []);
+    shopping             = ld('shopping',             []);
+    recurringTasks       = ld('recurringTasks',       []);
+    onceTasks            = ld('onceTasks',            []);
+    completionLog        = ld('completionLog',        []);
+    pointAdjustments     = ld('pointAdjustments',     []);
+    productMap           = ld('productMap',           {});
+    quickTiles           = ld('quickTiles',           []);
+    erfassenTiles        = ld('erfassenTiles',        []);
+    deletedIds           = ld('deletedIds',           {});
+    points               = ld('points',               { monat: mk() });
+    monthHistory         = ld('monthHistory',         []);
+    productGroups        = ld('productGroups',        []);
+    adminPin             = ld('adminPin',             '0000');
+    adminPinUpdatedAt    = ld('adminPinUpdatedAt',    0);
+    calEmbedUrl          = ld('calEmbedUrl',          '');
+    calEmbedUrlUpdatedAt = ld('calEmbedUrlUpdatedAt', 0);
+    cloudSyncUrl         = ld('cloudSyncUrl',         '');
+    _localRev            = ld('_localRev',            _localRev);
+    _syncedRev           = ld('_syncedRev',           _syncedRev);
+    if(calEmbedUrl !== prevCal) applyEmbed(calEmbedUrl);
     renderAll();
   }
 });
