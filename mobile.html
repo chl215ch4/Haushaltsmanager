@@ -357,6 +357,11 @@
   .week-day-nm-m{font-size:12px;font-weight:700;color:var(--tx)}
   .week-day-m.today .week-day-nm-m{color:var(--acc2)}
   .week-day-dt-m{font-size:10px;color:var(--tx2);font-weight:600}
+  .week-day-add-m{background:var(--surf2);border:1px solid var(--brd);color:var(--tx2);border-radius:5px;width:22px;height:22px;display:inline-flex;align-items:center;justify-content:center;font-size:14px;font-weight:700;line-height:1;cursor:pointer;flex-shrink:0}
+  .week-day-add-m:active{border-color:var(--acc);color:var(--acc2);background:rgba(91,106,245,.15)}
+  .quick-em-bar{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+  .quick-em-btn{width:36px;height:36px;border-radius:8px;background:var(--surf2);border:1.5px solid var(--brd);font-size:19px;display:flex;align-items:center;justify-content:center;cursor:pointer}
+  .quick-em-btn.sel{border-color:var(--acc);background:rgba(91,106,245,.18)}
   .meal-chip-m{display:flex;align-items:center;gap:5px;padding:6px 7px;background:var(--surf2);border:1px solid var(--brd);border-radius:6px;font-size:11px;cursor:pointer}
   .meal-chip-m-nm{flex:1;font-weight:600;color:var(--tx);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .meal-chip-m-del{background:none;border:none;color:var(--tx2);font-size:12px;padding:2px 4px;cursor:pointer;line-height:1}
@@ -1089,6 +1094,30 @@
     <div class="modal-acts">
       <button class="btn btn-primary btn-lg" onclick="saveRecipeM()">💾 Rezept speichern</button>
       <button class="btn btn-ghost btn-lg" onclick="closeSheet('sh-recipe-edit')">Abbrechen</button>
+    </div>
+  </div>
+</div>
+
+<!-- MANUELLES ESSEN (OHNE REZEPT) -->
+<div class="overlay" id="sh-manual-meal">
+  <div class="sheet">
+    <div class="sheet-handle"></div>
+    <div class="sheet-title" id="mm-m-title-hdr">🍽️ Essen ohne Rezept</div>
+    <input type="hidden" id="mm-m-date" />
+    <input type="hidden" id="mm-m-entry-id" />
+    <div class="form-grp">
+      <label>Icon</label>
+      <div class="quick-em-bar" id="mm-m-em-bar"></div>
+      <input type="text" id="mm-m-emoji" maxlength="4" placeholder="🍕" style="font-size:22px;text-align:center" />
+    </div>
+    <div class="form-grp">
+      <label>Was gibt es zu essen?</label>
+      <input type="text" id="mm-m-title" placeholder="z.B. Tiefkühlpizza, Pizza bestellen, Reste…" onkeydown="if(event.key==='Enter') saveManualMealM()" />
+    </div>
+    <div class="modal-acts">
+      <button class="btn btn-primary btn-lg" onclick="saveManualMealM()">💾 Speichern</button>
+      <button class="btn btn-danger btn-lg" id="mm-m-del-btn" style="display:none" onclick="deleteManualMealFromSheetM()">🗑️ Entfernen</button>
+      <button class="btn btn-ghost btn-lg" onclick="closeSheet('sh-manual-meal')">Abbrechen</button>
     </div>
   </div>
 </div>
@@ -1896,7 +1925,7 @@ function loadDbObj(data){
 }
 
 /* ══ TWO-WAY SYNC (PULL -> MERGE -> PUSH) ═══════════════════════ */
-const APP_SYNC_VERSION = 'v8';
+const APP_SYNC_VERSION = 'v9';
 let _cloudMultiCell = ld('_cloudMultiCell', false);
 const _syncDiag = {
   lastAttemptAt: 0,
@@ -2728,14 +2757,21 @@ function handleAddShopSearch(val){
   const res = document.getElementById('as-results');
   const q = val.trim().toLowerCase();
   if(!q){ res.classList.remove('vis'); return; }
-  const matches = Object.values(productMap).filter(p=>p.name.toLowerCase().includes(q));
-  if(!matches.length){ res.innerHTML='<div class="search-res" style="color:var(--tx2);font-size:12px">Kein Treffer</div>'; res.classList.add('vis'); return; }
+  const grpMatches = productGroups
+    .filter(g => (g.name || '').toLowerCase().includes(q))
+    .map(g => ({ name: g.name, emoji: g.emoji || '🏷️', sub: '🏷️ Gruppe' }));
+  const prodMatches = Object.values(productMap)
+    .filter(p => (p.name || '').toLowerCase().includes(q) || (p.location || '').toLowerCase().includes(q) || (p.barcode && String(p.barcode).toLowerCase().includes(q)))
+    .sort((a,b) => a.name.localeCompare(b.name,'de'))
+    .map(p => ({ name: p.name, emoji: p.emoji || '🛒', sub: p.location || '' }));
+  const matches = [...grpMatches, ...prodMatches].slice(0, 12);
+  if(!matches.length){ res.innerHTML='<div class="search-res" style="color:var(--tx2);font-size:12px">Kein Treffer – einfach frei eingeben</div>'; res.classList.add('vis'); return; }
   res.innerHTML='';
-  matches.forEach(p=>{
+  matches.forEach(m=>{
     const d=document.createElement('div'); d.className='search-res';
-    d.innerHTML=`<span style="font-size:20px">${p.emoji}</span><span style="font-weight:600">${p.name}</span>`;
+    d.innerHTML=`<span style="font-size:20px">${escHtml(m.emoji)}</span><span style="font-weight:600;flex:1">${escHtml(m.name)}</span><span style="font-size:11px;color:var(--tx2)">${escHtml(m.sub)}</span>`;
     d.onclick=()=>{
-      document.getElementById('as-name').value=p.name;
+      document.getElementById('as-name').value=m.name;
       document.getElementById('as-search').value='';
       res.classList.remove('vis');
     };
@@ -2747,25 +2783,36 @@ function handleAddShopSearch(val){
 function saveAddShop(){
   const name = document.getElementById('as-name').value.trim();
   if(!name){ toast('Bitte Namen eingeben','warn'); return; }
-  const qty = parseInt(document.getElementById('as-qty').value)||1;
-  const p = Object.values(productMap).find(p=>p.name.toLowerCase()===name.toLowerCase());
-  const emoji = p ? p.emoji : '🛒';
-  const barcode = p ? p.barcode : null;
-  const ex = shopping.find(s=>s.name.toLowerCase()===name.toLowerCase()&&!s.done);
+  const qty = Math.max(1, parseInt(document.getElementById('as-qty').value) || 1);
+  const p = Object.values(productMap).find(p => p.name.toLowerCase() === name.toLowerCase());
+  const grp = getProductGroup((p && p.barcode) || name);
+  const effName    = grp ? grp.name : name;
+  const effEmoji   = grp ? (grp.emoji || (p ? p.emoji : '🛒')) : (p ? p.emoji : '🛒');
+  const effBarcode = grp ? null : (p ? p.barcode : null);
+  const effGroupId = grp ? grp.id : null;
+
+  const ex = shopping.find(s =>
+    (effGroupId && (s.groupId === effGroupId || (s.name || '').toLowerCase() === effName.toLowerCase())) ||
+    (!effGroupId && ((effBarcode && s.barcode === effBarcode) || (s.name || '').toLowerCase() === effName.toLowerCase()))
+  );
   const nowTs = Date.now();
   if(ex){
-    ex.qty += qty;
+    if(ex.done){ ex.done = false; ex.qty = qty; }
+    else { ex.qty = (Number(ex.qty) || 1) + qty; }
     if(ex.inCart){ ex.inCart = false; ex.cartAt = nowTs; }
+    ex.name = effName;
+    ex.emoji = effEmoji;
+    if(effGroupId) ex.groupId = effGroupId;
     ex.updatedAt = nowTs;
   } else {
-    shopping.push({id:uid(), barcode, name, emoji, qty, done:false, updatedAt:nowTs});
+    shopping.push({ id:uid(), groupId:effGroupId, barcode:effBarcode, name:effName, emoji:effEmoji, qty, done:false, updatedAt:nowTs });
   }
   persist(); closeSheet('sh-add-shop');
   document.getElementById('as-name').value='';
   document.getElementById('as-qty').value='1';
   renderEinkauf();
   renderDashboard();
-  toast(`🛒 ${name} hinzugefügt`);
+  toast(`🛒 ${qty}× ${effEmoji} ${effName} hinzugefügt`);
 }
 
 /* ── RENDER: DASHBOARD ────────────────────────────── */
@@ -3853,7 +3900,15 @@ function renderWeekPlanM(){
     const dayMeals = mealPlan.filter(m => m && m.date === day.date);
     const card = document.createElement('div');
     card.className = 'week-day-m' + (day.isToday ? ' today' : '');
-    card.innerHTML = `<div class="week-day-hdr-m"><span class="week-day-nm-m">${day.label}</span><span class="week-day-dt-m">${day.weekdayShort}, ${day.shortDate}</span></div>`;
+    card.innerHTML = `
+      <div class="week-day-hdr-m">
+        <div style="display:flex;align-items:baseline;gap:4px;min-width:0">
+          <span class="week-day-nm-m">${day.label}</span>
+          <span class="week-day-dt-m">${day.weekdayShort}, ${day.shortDate}</span>
+        </div>
+        <button class="week-day-add-m" onclick="openManualMealM('${day.date}')" title="Manuelles Essen eintragen">＋</button>
+      </div>
+    `;
 
     if(!dayMeals.length){
       const empty = document.createElement('div');
@@ -3862,10 +3917,15 @@ function renderWeekPlanM(){
       card.appendChild(empty);
     } else {
       dayMeals.forEach(entry => {
-        const rec = recipes.find(r => r.id === entry.recipeId);
+        const rec = entry.recipeId ? recipes.find(r => r.id === entry.recipeId) : null;
+        const isManual = !entry.recipeId || !!entry.manual;
         const chip = document.createElement('div');
         chip.className = 'meal-chip-m';
-        chip.onclick = () => { if(rec) openRecipeDetailM(rec.id); else toast('Rezept wurde entfernt','warn'); };
+        chip.onclick = () => {
+          if(rec) openRecipeDetailM(rec.id);
+          else if(isManual) openManualMealM(entry.date, entry.id);
+          else toast('Rezept wurde entfernt','warn');
+        };
         chip.innerHTML = `
           <span>${escHtml(rec ? rec.emoji : (entry.emoji || '🍽️'))}</span>
           <span class="meal-chip-m-nm">${escHtml(rec ? rec.title : entry.title)}</span>
@@ -3876,6 +3936,80 @@ function renderWeekPlanM(){
     }
     strip.appendChild(card);
   });
+}
+
+function openManualMealM(dateStr, editEntryId = null){
+  const entry = editEntryId ? mealPlan.find(m => m.id === editEntryId) : null;
+  const dayObj = getNext7Days().find(d => d.date === dateStr);
+  const dayText = dayObj ? `${dayObj.longLabel} (${dayObj.weekdayShort}, ${dayObj.shortDate})` : fmtD(dateStr);
+
+  document.getElementById('mm-m-date').value = dateStr;
+  document.getElementById('mm-m-entry-id').value = entry ? entry.id : '';
+  document.getElementById('mm-m-title').value = entry ? (entry.title || '') : '';
+  document.getElementById('mm-m-emoji').value = entry ? (entry.emoji || '🍕') : '🍕';
+  document.getElementById('mm-m-title-hdr').textContent = entry
+    ? `✏️ Essen bearbeiten · ${dayText}`
+    : `🍽️ Essen für ${dayText}`;
+  document.getElementById('mm-m-del-btn').style.display = entry ? '' : 'none';
+
+  const bar = document.getElementById('mm-m-em-bar');
+  const quickMealEm = ['🍕','🥡','🍔','🍟','🌭','🥙','🍣','🥗','🍲','🍝','🥪','🌮','🍽️'];
+  const curEm = document.getElementById('mm-m-emoji').value;
+  bar.innerHTML = '';
+  quickMealEm.forEach(em => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'quick-em-btn' + (em === curEm ? ' sel' : '');
+    b.textContent = em;
+    b.onclick = () => {
+      document.getElementById('mm-m-emoji').value = em;
+      bar.querySelectorAll('.quick-em-btn').forEach(x => x.classList.toggle('sel', x === b));
+    };
+    bar.appendChild(b);
+  });
+
+  openSheet('sh-manual-meal');
+  setTimeout(() => document.getElementById('mm-m-title').focus(), 120);
+}
+
+function saveManualMealM(){
+  const dateStr = document.getElementById('mm-m-date').value;
+  const editId  = document.getElementById('mm-m-entry-id').value;
+  const title   = document.getElementById('mm-m-title').value.trim();
+  const emoji   = document.getElementById('mm-m-emoji').value.trim() || '🍽️';
+  if(!title){ toast('Bitte ein Gericht eingeben', 'warn'); return; }
+  const nowTs = Date.now();
+
+  if(editId){
+    const entry = mealPlan.find(m => m.id === editId);
+    if(entry){
+      entry.title = title;
+      entry.emoji = emoji;
+      entry.updatedAt = nowTs;
+    }
+    toast(`✅ „${title}“ aktualisiert`);
+  } else {
+    mealPlan.push({
+      id: 'mp_' + uid(),
+      date: dateStr,
+      recipeId: null,
+      manual: true,
+      title,
+      emoji,
+      updatedAt: nowTs
+    });
+    const dayObj = getNext7Days().find(d => d.date === dateStr);
+    toast(`🍽️ ${emoji} ${title} für ${dayObj ? dayObj.longLabel : fmtD(dateStr)} eingetragen`);
+  }
+  persist();
+  closeSheet('sh-manual-meal');
+}
+
+function deleteManualMealFromSheetM(){
+  const editId = document.getElementById('mm-m-entry-id').value;
+  if(!editId) return;
+  closeSheet('sh-manual-meal');
+  removeMealPlanM(editId);
 }
 
 function renderRecipesGridM(){

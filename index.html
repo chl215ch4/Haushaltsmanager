@@ -313,6 +313,8 @@
     .week-day-name{font-size:12px;font-weight:700;color:var(--tx)}
     .week-day.today .week-day-name{color:var(--acc2)}
     .week-day-date{font-size:10px;color:var(--tx2);font-weight:600}
+    .week-day-add{background:var(--surf2);border:1px solid var(--brd);color:var(--tx2);border-radius:5px;width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;font-size:13px;font-weight:700;line-height:1;cursor:pointer;transition:all var(--tr);flex-shrink:0}
+    .week-day-add:hover{border-color:var(--acc);color:var(--acc2);background:rgba(91,106,245,.15)}
     .week-day-list{display:flex;flex-direction:column;gap:5px;flex:1}
     .week-empty{font-size:11px;color:var(--tx2);opacity:.55;text-align:center;margin:auto 0;padding:8px 2px}
     .meal-chip{display:flex;align-items:center;gap:6px;padding:6px 7px;background:var(--surf2);border:1px solid var(--brd);border-radius:6px;cursor:pointer;transition:all var(--tr);font-size:11px}
@@ -817,15 +819,23 @@
 <div class="overlay" id="m-add-shop">
   <div class="modal">
     <div class="modal-title">🛒 Artikel zur Einkaufsliste hinzufügen</div>
-    <div class="form-grp"><label>Emoji</label><div class="epick" id="shop-epick"></div></div>
-    <div class="form-grp"><label>Name</label><input type="text" id="shop-name" placeholder="z.B. Äpfel, Haferflocken…" /></div>
-    <div class="form-grp"><label>Menge / Stückzahl</label><input type="number" id="shop-qty" min="1" value="1" /></div>
     <div class="form-grp">
-      <label>Aus vorhandenem Katalog wählen (optional)</label>
+      <label>🔍 Aus Katalog suchen (Textsuche)</label>
+      <input type="text" id="shop-catalog-search" placeholder="Produktname, Gruppe oder Barcode tippen…" oninput="handleShopCatalogSearch(this.value)" onfocus="handleShopCatalogSearch(this.value)" autocomplete="off" />
+      <div class="search-results-list" id="shop-catalog-results"></div>
+    </div>
+    <div class="form-grp">
+      <label>Oder aus Liste wählen (optional)</label>
       <select id="shop-catalog-select" onchange="handleShopCatalogSelect(this.value)">
         <option value="">-- Freier Name (kein Katalogprodukt) --</option>
       </select>
     </div>
+    <div class="form-grp"><label>Emoji</label><div class="epick" id="shop-epick"></div></div>
+    <div class="form-row">
+      <div class="form-grp" style="flex:2"><label>Name</label><input type="text" id="shop-name" placeholder="z.B. Äpfel, Haferflocken…" onkeydown="if(event.key==='Enter') saveManualShoppingItem()" /></div>
+      <div class="form-grp" style="flex:1"><label>Anzahl</label><input type="number" id="shop-qty" min="1" value="1" onkeydown="if(event.key==='Enter') saveManualShoppingItem()" /></div>
+    </div>
+    <input type="hidden" id="shop-group-id" />
     <div class="modal-acts">
       <button class="btn btn-secondary" onclick="closeM('m-add-shop')">Abbrechen</button>
       <button class="btn btn-primary"   onclick="saveManualShoppingItem()">Hinzufügen</button>
@@ -1318,6 +1328,51 @@ function doPost(e){
     <div class="modal-acts">
       <button class="btn btn-secondary" onclick="closeM('m-recipe-edit')">Abbrechen</button>
       <button class="btn btn-primary" onclick="saveRecipe()">💾 Rezept speichern</button>
+    </div>
+  </div>
+</div>
+
+<!-- 19. Catalog Product -> Add to Shopping List (Quantity Prompt) -->
+<div class="overlay" id="m-cat-to-shop">
+  <div class="modal" style="width:400px">
+    <div class="modal-title">🛒 Auf die Einkaufsliste</div>
+    <input type="hidden" id="c2s-barcode" />
+    <div style="display:flex;align-items:center;gap:12px;padding:10px 12px;background:var(--bg);border:1px solid var(--brd);border-radius:var(--rs);margin-bottom:14px">
+      <span id="c2s-emoji" style="font-size:28px;line-height:1">🛒</span>
+      <div style="min-width:0;flex:1">
+        <div id="c2s-name" style="font-size:14px;font-weight:700"></div>
+        <div id="c2s-sub" style="font-size:11px;color:var(--tx2);margin-top:2px"></div>
+      </div>
+    </div>
+    <div class="form-grp">
+      <label>Anzahl</label>
+      <input type="number" id="c2s-qty" min="1" value="1" onkeydown="if(event.key==='Enter') confirmCatalogAddToShop()" />
+    </div>
+    <div class="modal-acts">
+      <button class="btn btn-secondary" onclick="closeM('m-cat-to-shop')">Abbrechen</button>
+      <button class="btn btn-primary" onclick="confirmCatalogAddToShop()">🛒 Hinzufügen</button>
+    </div>
+  </div>
+</div>
+
+<!-- 20. Manual Meal Plan Entry (without recipe) -->
+<div class="overlay" id="m-manual-meal">
+  <div class="modal" style="width:440px">
+    <div class="modal-title" id="mm-modal-title">🍽️ Essen ohne Rezept eintragen</div>
+    <input type="hidden" id="mm-date" />
+    <input type="hidden" id="mm-entry-id" />
+    <div class="form-grp">
+      <label>Icon wählen</label>
+      <div class="epick" id="mm-epick"></div>
+    </div>
+    <div class="form-grp">
+      <label>Was gibt es zu essen?</label>
+      <input type="text" id="mm-title" placeholder="z.B. Tiefkühlpizza, Pizza bestellen, Reste…" onkeydown="if(event.key==='Enter') saveManualMeal()" />
+    </div>
+    <div class="modal-acts">
+      <button class="btn btn-danger" id="mm-del-btn" style="display:none;margin-right:auto" onclick="deleteManualMealFromModal()">🗑️ Entfernen</button>
+      <button class="btn btn-secondary" onclick="closeM('m-manual-meal')">Abbrechen</button>
+      <button class="btn btn-primary" onclick="saveManualMeal()">💾 Speichern</button>
     </div>
   </div>
 </div>
@@ -2124,7 +2179,7 @@ function loadDatabaseObject(data){
 }
 
 /* ══ TWO-WAY SYNC (PULL -> MERGE -> PUSH) ═══════════════════════ */
-const APP_SYNC_VERSION = 'v8';
+const APP_SYNC_VERSION = 'v9';
 let _cloudMultiCell = ld('_cloudMultiCell', false);
 const _syncDiag = {
   lastAttemptAt: 0,
@@ -3086,12 +3141,17 @@ function renderExpiryList(){
 function openAddShoppingModal(){
   document.getElementById('shop-name').value = '';
   document.getElementById('shop-qty').value = 1;
+  document.getElementById('shop-group-id').value = '';
+  const searchInp = document.getElementById('shop-catalog-search');
+  const resBox = document.getElementById('shop-catalog-results');
+  if(searchInp) searchInp.value = '';
+  if(resBox){ resBox.innerHTML = ''; resBox.classList.remove('vis'); }
   _shopEmoji = '🛒';
   buildEPick('shop-epick', ALL_EM, _shopEmoji, em => _shopEmoji = em);
 
   const sel = document.getElementById('shop-catalog-select');
   sel.innerHTML = '<option value="">-- Freier Name (kein Katalogprodukt) --</option>';
-  Object.values(productMap).forEach(p => {
+  Object.values(productMap).sort((a,b) => a.name.localeCompare(b.name,'de')).forEach(p => {
     const opt = document.createElement('option');
     opt.value = p.barcode;
     opt.textContent = `${p.emoji} ${p.name} (${p.location})`;
@@ -3099,27 +3159,124 @@ function openAddShoppingModal(){
   });
 
   openM('m-add-shop');
-  setTimeout(()=>document.getElementById('shop-name').focus(),100);
+  setTimeout(() => (searchInp || document.getElementById('shop-name')).focus(), 100);
+}
+
+function handleShopCatalogSearch(val){
+  const res = document.getElementById('shop-catalog-results');
+  if(!res) return;
+  const q = (val || '').trim().toLowerCase();
+  if(!q){ res.classList.remove('vis'); res.innerHTML = ''; return; }
+
+  const grpMatches = productGroups
+    .filter(g => (g.name || '').toLowerCase().includes(q))
+    .map(g => ({ kind:'group', id:g.id, name:g.name, emoji:g.emoji || '🏷️', sub:'🏷️ Produkt-Gruppe' }));
+  const prodMatches = Object.values(productMap)
+    .filter(p => (p.name || '').toLowerCase().includes(q) || (p.location || '').toLowerCase().includes(q) || (p.barcode && String(p.barcode).toLowerCase().includes(q)))
+    .sort((a,b) => a.name.localeCompare(b.name,'de'))
+    .map(p => ({ kind:'prod', barcode:p.barcode, name:p.name, emoji:p.emoji || '🛒', sub:`📍 ${p.location}` }));
+
+  const matches = [...grpMatches, ...prodMatches].slice(0, 12);
+  res.innerHTML = '';
+  if(!matches.length){
+    res.innerHTML = '<div style="padding:7px 10px;font-size:12px;color:var(--tx2)">Kein Katalog-Treffer – du kannst den Namen frei unten eingeben</div>';
+    res.classList.add('vis');
+    return;
+  }
+
+  matches.forEach(m => {
+    const item = document.createElement('div');
+    item.className = 'search-res-item';
+    item.innerHTML = `<span style="font-size:18px">${escHtml(m.emoji)}</span><span style="font-weight:600;flex:1">${escHtml(m.name)}</span><span style="font-size:11px;color:var(--tx2)">${escHtml(m.sub)}</span>`;
+    item.onclick = () => {
+      if(m.kind === 'group'){
+        document.getElementById('shop-name').value = m.name;
+        document.getElementById('shop-group-id').value = m.id;
+        document.getElementById('shop-catalog-select').value = '';
+        _shopEmoji = m.emoji;
+        buildEPick('shop-epick', ALL_EM, _shopEmoji, em => _shopEmoji = em);
+      } else {
+        document.getElementById('shop-catalog-select').value = m.barcode;
+        document.getElementById('shop-group-id').value = '';
+        handleShopCatalogSelect(m.barcode);
+      }
+      document.getElementById('shop-catalog-search').value = '';
+      res.classList.remove('vis');
+      document.getElementById('shop-qty').focus();
+    };
+    res.appendChild(item);
+  });
+  res.classList.add('vis');
 }
 
 function handleShopCatalogSelect(barcode){
+  document.getElementById('shop-group-id').value = '';
   if(barcode && productMap[barcode]){
     const p = productMap[barcode];
-    document.getElementById('shop-name').value = p.name;
-    _shopEmoji = p.emoji;
+    const grp = getProductGroup(p.barcode || p.name);
+    document.getElementById('shop-name').value = grp ? grp.name : p.name;
+    if(grp) document.getElementById('shop-group-id').value = grp.id;
+    _shopEmoji = grp ? (grp.emoji || p.emoji) : p.emoji;
     buildEPick('shop-epick', ALL_EM, _shopEmoji, em => _shopEmoji = em);
   }
+}
+
+function addOrIncrementShoppingItem({ name, emoji, qty, barcode = null, groupId = null }){
+  const cleanName = (name || '').trim();
+  const addQty = Math.max(1, parseInt(qty) || 1);
+  const nowTs = Date.now();
+  const grp = groupId ? productGroups.find(g => g.id === groupId) : getProductGroup(barcode || cleanName);
+  const effName    = grp ? grp.name : cleanName;
+  const effEmoji   = grp ? (grp.emoji || emoji || '🛒') : (emoji || '🛒');
+  const effBarcode = grp ? null : (barcode || null);
+  const effGroupId = grp ? grp.id : null;
+
+  const existing = shopping.find(s =>
+    (effGroupId && (s.groupId === effGroupId || (s.name || '').trim().toLowerCase() === effName.toLowerCase())) ||
+    (!effGroupId && ((effBarcode && s.barcode === effBarcode) || (s.name || '').trim().toLowerCase() === effName.toLowerCase()))
+  );
+
+  if(existing){
+    if(existing.done){
+      existing.done = false;
+      existing.qty = addQty;
+    } else {
+      existing.qty = (Number(existing.qty) || 1) + addQty;
+    }
+    if(existing.inCart){
+      existing.inCart = false;
+      existing.cartAt = nowTs;
+    }
+    existing.name = effName;
+    existing.emoji = effEmoji;
+    if(effGroupId) existing.groupId = effGroupId;
+    if(effBarcode && !existing.barcode) existing.barcode = effBarcode;
+    existing.updatedAt = nowTs;
+  } else {
+    shopping.push({
+      id: uid(),
+      groupId: effGroupId,
+      barcode: effBarcode,
+      name: effName,
+      emoji: effEmoji,
+      qty: addQty,
+      done: false,
+      updatedAt: nowTs
+    });
+  }
+  return { name: effName, emoji: effEmoji, qty: addQty, isGroup: !!grp };
 }
 
 function saveManualShoppingItem(){
   const name = document.getElementById('shop-name').value.trim();
   const qty = parseInt(document.getElementById('shop-qty').value) || 1;
   const barcode = document.getElementById('shop-catalog-select').value || null;
+  const groupId = document.getElementById('shop-group-id')?.value || null;
   if(!name){ toast('Bitte Artikelnamen angeben','warn'); return; }
 
-  shopping.push({ id:uid(), barcode, name, emoji:_shopEmoji, qty, done:false, updatedAt:Date.now() });
+  const res = addOrIncrementShoppingItem({ name, emoji: _shopEmoji, qty, barcode, groupId });
   persist(); closeM('m-add-shop');
-  toast(`🛒 ${name} zur Einkaufsliste hinzugefügt`);
+  toast(`🛒 ${res.qty}× ${res.emoji} ${res.name} auf Einkaufsliste`);
   renderShopping();
 }
 
@@ -4205,13 +4362,52 @@ function renderCatalogList(){
           <span style="font-family:monospace;color:var(--acc2)">🏷️ ${p.barcode}</span>
         </div>
       </div>
-      <div style="display:flex;gap:4px">
+      <div style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end">
+        <button class="btn btn-xs btn-green" onclick="openCatalogAddToShopModal('${p.barcode}')" title="Auf die Einkaufsliste setzen">🛒 Einkauf</button>
         <button class="btn btn-xs btn-secondary" onclick="openEditCatalogProductModal('${p.barcode}')">✎ Bearbeiten</button>
         <button class="btn btn-xs btn-danger" onclick="deleteCatalogProduct('${p.barcode}')">✕</button>
       </div>
     `;
     c.appendChild(el);
   });
+}
+
+function openCatalogAddToShopModal(barcode){
+  const p = productMap[barcode];
+  if(!p) return;
+  const grp = getProductGroup(p.barcode || p.name);
+  document.getElementById('c2s-barcode').value = p.barcode;
+  document.getElementById('c2s-emoji').textContent = grp ? (grp.emoji || p.emoji || '🛒') : (p.emoji || '🛒');
+  document.getElementById('c2s-name').textContent = p.name;
+  document.getElementById('c2s-sub').textContent = grp
+    ? `🏷️ Wird als Gruppe „${grp.name}“ auf die Einkaufsliste gesetzt`
+    : `📍 ${p.location}`;
+  document.getElementById('c2s-qty').value = '1';
+  openM('m-cat-to-shop');
+  setTimeout(() => {
+    const inp = document.getElementById('c2s-qty');
+    inp.focus();
+    inp.select();
+  }, 100);
+}
+
+function confirmCatalogAddToShop(){
+  const barcode = document.getElementById('c2s-barcode').value;
+  const qty = parseInt(document.getElementById('c2s-qty').value) || 1;
+  const p = productMap[barcode];
+  if(!p) return;
+  const grp = getProductGroup(p.barcode || p.name);
+  const res = addOrIncrementShoppingItem({
+    name: p.name,
+    emoji: p.emoji,
+    qty,
+    barcode: p.barcode,
+    groupId: grp ? grp.id : null
+  });
+  persist();
+  closeM('m-cat-to-shop');
+  renderShopping();
+  toast(`🛒 ${res.qty}× ${res.emoji} ${res.name} auf Einkaufsliste gesetzt`);
 }
 
 let _currentCatalogView = 'catalog';
@@ -5054,7 +5250,13 @@ function renderWeekPlan(){
 
     const hdr = document.createElement('div');
     hdr.className = 'week-day-hdr';
-    hdr.innerHTML = `<span class="week-day-name">${day.label}</span><span class="week-day-date">${day.weekdayShort}, ${day.shortDate}</span>`;
+    hdr.innerHTML = `
+      <div style="display:flex;align-items:baseline;gap:5px;min-width:0">
+        <span class="week-day-name">${day.label}</span>
+        <span class="week-day-date">${day.weekdayShort}, ${day.shortDate}</span>
+      </div>
+      <button class="week-day-add" title="Manuelles Essen für ${day.longLabel} eintragen" onclick="openManualMealModal('${day.date}')">＋</button>
+    `;
     col.appendChild(hdr);
 
     const list = document.createElement('div');
@@ -5063,11 +5265,16 @@ function renderWeekPlan(){
       list.innerHTML = '<div class="week-empty">Frei</div>';
     } else {
       dayMeals.forEach(entry => {
-        const rec = recipes.find(r => r.id === entry.recipeId);
+        const rec = entry.recipeId ? recipes.find(r => r.id === entry.recipeId) : null;
+        const isManual = !entry.recipeId || !!entry.manual;
         const chip = document.createElement('div');
         chip.className = 'meal-chip';
-        chip.title = (rec ? rec.title : entry.title) + ' — Klicken für Rezept';
-        chip.onclick = () => { if(rec) openRecipeDetail(rec.id); else toast('Rezept wurde entfernt','warn'); };
+        chip.title = (rec ? rec.title : entry.title) + (isManual ? ' — Klicken zum Bearbeiten' : ' — Klicken für Rezept');
+        chip.onclick = () => {
+          if(rec) openRecipeDetail(rec.id);
+          else if(isManual) openManualMealModal(entry.date, entry.id);
+          else toast('Rezept wurde entfernt','warn');
+        };
         chip.innerHTML = `
           <span class="meal-chip-em">${escHtml(rec ? rec.emoji : (entry.emoji || '🍽️'))}</span>
           <span class="meal-chip-nm">${escHtml(rec ? rec.title : entry.title)}</span>
@@ -5079,6 +5286,68 @@ function renderWeekPlan(){
     col.appendChild(list);
     grid.appendChild(col);
   });
+}
+
+let _manualMealEmoji = '🍕';
+function openManualMealModal(dateStr, editEntryId = null){
+  const entry = editEntryId ? mealPlan.find(m => m.id === editEntryId) : null;
+  const dayObj = getNext7Days().find(d => d.date === dateStr);
+  const dayText = dayObj ? `${dayObj.longLabel} (${dayObj.weekdayShort}, ${dayObj.shortDate})` : fmtD(dateStr);
+
+  document.getElementById('mm-date').value = dateStr;
+  document.getElementById('mm-entry-id').value = entry ? entry.id : '';
+  document.getElementById('mm-title').value = entry ? (entry.title || '') : '';
+  document.getElementById('mm-modal-title').textContent = entry
+    ? `✏️ Essen bearbeiten · ${dayText}`
+    : `🍽️ Essen für ${dayText}`;
+  document.getElementById('mm-del-btn').style.display = entry ? '' : 'none';
+
+  _manualMealEmoji = entry ? (entry.emoji || '🍕') : '🍕';
+  const quickMealEm = ['🍕','🥡','🍔','🍟','🌭','🥙','🍣','🥗','🍲','🍝','🥪','🌮','🥩','🍗','🐟','🥞','🍽️'];
+  buildEPick('mm-epick', quickMealEm, _manualMealEmoji, em => _manualMealEmoji = em);
+
+  openM('m-manual-meal');
+  setTimeout(() => document.getElementById('mm-title').focus(), 100);
+}
+
+function saveManualMeal(){
+  const dateStr = document.getElementById('mm-date').value;
+  const editId  = document.getElementById('mm-entry-id').value;
+  const title   = document.getElementById('mm-title').value.trim();
+  if(!title){ toast('Bitte ein Gericht eingeben', 'warn'); return; }
+  const nowTs = Date.now();
+
+  if(editId){
+    const entry = mealPlan.find(m => m.id === editId);
+    if(entry){
+      entry.title = title;
+      entry.emoji = _manualMealEmoji;
+      entry.updatedAt = nowTs;
+    }
+    toast(`✅ „${title}“ aktualisiert`);
+  } else {
+    mealPlan.push({
+      id: 'mp_' + uid(),
+      date: dateStr,
+      recipeId: null,
+      manual: true,
+      title,
+      emoji: _manualMealEmoji,
+      updatedAt: nowTs
+    });
+    const dayObj = getNext7Days().find(d => d.date === dateStr);
+    toast(`🍽️ ${_manualMealEmoji} ${title} für ${dayObj ? dayObj.longLabel : fmtD(dateStr)} eingetragen`);
+  }
+  persist();
+  closeM('m-manual-meal');
+  renderWeekPlan();
+}
+
+function deleteManualMealFromModal(){
+  const editId = document.getElementById('mm-entry-id').value;
+  if(!editId) return;
+  closeM('m-manual-meal');
+  removeMealPlanEntry(editId);
 }
 
 function renderRecipesGrid(){
